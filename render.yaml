@@ -68,7 +68,7 @@ services:
     runtime: node
     rootDir: apps/web
     plan: starter
-    buildCommand: npm ci && npm run build
+    buildCommand: npm ci --include=dev && npm run build
     startCommand: npm run start -- -p $PORT
     envVars:
       - key: NODE_ENV
