@@ -9,13 +9,29 @@ from fastapi import FastAPI, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from app.api.routes import audit, auth, health
+from app.api.routes import (
+    accounts,
+    audit,
+    auth,
+    cash,
+    exports,
+    health,
+    instruments,
+    journal,
+    media,
+    plans,
+    strategies,
+    trades,
+)
 from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging
 from app.core.security import SlidingWindowRateLimiter
 from app.db.indexes import ensure_indexes
 from app.db.mongo import MongoManager
 from app.db.seed import bootstrap_owner_from_env
+from app.services.account_service import DomainError
+from app.services.instrument_service import ensure_default_instruments
+from app.services.media_storage import ObjectStorageProtocol, build_object_storage
 
 logger = structlog.get_logger(__name__)
 
@@ -23,12 +39,14 @@ logger = structlog.get_logger(__name__)
 def create_app(
     settings_override: Settings | None = None,
     mongo_override: MongoManager | None = None,
+    storage_override: ObjectStorageProtocol | None = None,
 ) -> FastAPI:
     """Build and configure the FastAPI application."""
     settings = settings_override or get_settings()
     configure_logging(settings)
 
     mongo_manager = mongo_override or MongoManager(settings)
+    object_storage = storage_override or build_object_storage(settings)
     rate_limiter = SlidingWindowRateLimiter(
         max_attempts=settings.auth_rate_limit_max_attempts,
         window_seconds=settings.auth_rate_limit_window_seconds,
@@ -42,10 +60,12 @@ def create_app(
             index_count = await ensure_indexes(mongo_manager.db)
             app.state.indexes_ready = True
             await bootstrap_owner_from_env(mongo_manager.db, settings)
+            seeded_instruments = await ensure_default_instruments(mongo_manager.db)
             logger.info(
                 "Application startup complete",
                 app_env=settings.app_env,
                 indexes_verified=index_count,
+                instruments_seeded=seeded_instruments,
             )
         except Exception as exc:
             # Keep process alive for liveness reporting while readiness reports degraded.
@@ -67,6 +87,7 @@ def create_app(
 
     app.state.settings = settings
     app.state.mongo = mongo_manager
+    app.state.object_storage = object_storage
     app.state.rate_limiter = rate_limiter
     app.state.indexes_ready = False
 
@@ -77,6 +98,10 @@ def create_app(
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
     )
+
+    @app.exception_handler(DomainError)
+    async def handle_domain_error(_request: Request, exc: DomainError) -> JSONResponse:
+        return JSONResponse(status_code=exc.status_code, content={"detail": exc.message})
 
     @app.middleware("http")
     async def request_context_and_security_headers(
@@ -114,6 +139,15 @@ def create_app(
     app.include_router(health.router, prefix="/api/v1")
     app.include_router(auth.router, prefix="/api/v1")
     app.include_router(audit.router, prefix="/api/v1")
+    app.include_router(accounts.router, prefix="/api/v1")
+    app.include_router(instruments.router, prefix="/api/v1")
+    app.include_router(strategies.router, prefix="/api/v1")
+    app.include_router(plans.router, prefix="/api/v1")
+    app.include_router(trades.router, prefix="/api/v1")
+    app.include_router(journal.router, prefix="/api/v1")
+    app.include_router(media.router, prefix="/api/v1")
+    app.include_router(cash.router, prefix="/api/v1")
+    app.include_router(exports.router, prefix="/api/v1")
     return app
 
 

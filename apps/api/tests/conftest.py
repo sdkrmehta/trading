@@ -17,6 +17,7 @@ from pymongo.errors import DuplicateKeyError
 from app.core.config import Settings
 from app.db.mongo import MongoManager
 from app.main import create_app
+from app.services.media_storage import InMemoryObjectStorage
 
 
 @dataclass
@@ -35,24 +36,61 @@ class _DeleteResult:
     deleted_count: int
 
 
+def _extract_values(doc: Any, parts: list[str]) -> list[Any]:
+    if not parts:
+        return [doc]
+    head, *tail = parts
+    if isinstance(doc, list):
+        out: list[Any] = []
+        for elem in doc:
+            out.extend(_extract_values(elem, parts))
+        return out
+    if isinstance(doc, dict) and head in doc:
+        return _extract_values(doc[head], tail)
+    return [None]
+
+
 def _get_nested(doc: dict[str, Any], dotted_key: str) -> Any:
-    current: Any = doc
-    for part in dotted_key.split("."):
-        if isinstance(current, dict) and part in current:
-            current = current[part]
+    values = _extract_values(doc, dotted_key.split("."))
+    return values[0] if len(values) == 1 else values
+
+
+def _match_operator(actual_vals: list[Any], expr: dict[str, Any]) -> bool:
+    for op, target in expr.items():
+        if op == "$type":
+            if target == "string" and not any(isinstance(v, str) for v in actual_vals):
+                return False
+        elif op == "$in":
+            if not any(v in target for v in actual_vals):
+                return False
+        elif op == "$ne":
+            if any(v == target for v in actual_vals):
+                return False
+        elif op == "$gte":
+            if not any(v is not None and v >= target for v in actual_vals):
+                return False
+        elif op == "$gt":
+            if not any(v is not None and v > target for v in actual_vals):
+                return False
+        elif op == "$lte":
+            if not any(v is not None and v <= target for v in actual_vals):
+                return False
+        elif op == "$lt":
+            if not any(v is not None and v < target for v in actual_vals):
+                return False
         else:
-            return None
-    return current
+            return False
+    return True
 
 
 def _matches(doc: dict[str, Any], query: dict[str, Any]) -> bool:
     for key, expected in query.items():
-        actual = _get_nested(doc, key)
-        if isinstance(expected, dict) and "$type" in expected:
-            if expected["$type"] == "string" and not isinstance(actual, str):
+        actual_vals = _extract_values(doc, key.split("."))
+        if isinstance(expected, dict) and any(k.startswith("$") for k in expected):
+            if not _match_operator(actual_vals, expected):
                 return False
             continue
-        if actual != expected:
+        if not any(v == expected for v in actual_vals):
             return False
     return True
 
@@ -232,14 +270,18 @@ async def create_test_client(
 
     mongo_manager: MongoManager
     if use_real_mongo:
-        # Isolate each test run with a unique suffix when running against a real MongoDB daemon.
         db_name = f"tj_test_{ObjectId()}"
         settings = make_test_settings(mongodb_db_name=db_name, **setting_overrides)
         mongo_manager = MongoManager(settings)
     else:
         mongo_manager = InMemoryMongoManager(settings)
 
-    app = create_app(settings_override=settings, mongo_override=mongo_manager)
+    storage = InMemoryObjectStorage()
+    app = create_app(
+        settings_override=settings,
+        mongo_override=mongo_manager,
+        storage_override=storage,
+    )
 
     async with app.router.lifespan_context(app):
         transport = ASGITransport(app=app)

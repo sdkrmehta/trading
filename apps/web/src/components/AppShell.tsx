@@ -28,11 +28,11 @@ export interface NavItem {
 
 export const NAV_ITEMS: NavItem[] = [
   { label: "Overview", href: "/", icon: Activity },
-  { label: "Journal", href: "/journal", icon: BookOpen, phaseBadge: "P1" },
-  { label: "Plan", href: "/plan", icon: Compass, phaseBadge: "P1" },
+  { label: "Journal", href: "/journal", icon: BookOpen },
+  { label: "Plan", href: "/plan", icon: Compass },
   { label: "Analytics", href: "/analytics", icon: BarChart3, phaseBadge: "P3" },
   { label: "AI Coach", href: "/ai-coach", icon: Bot, phaseBadge: "P4" },
-  { label: "Connections", href: "/connections", icon: Link2, phaseBadge: "P2" },
+  { label: "Connections", href: "/connections", icon: Link2, phaseBadge: "1B/2" },
   { label: "Settings", href: "/settings", icon: Settings },
 ];
 
@@ -116,7 +116,7 @@ export function AppShell({ children }: AppShellProps) {
         <div className="flex h-14 items-center justify-between border-b border-border px-4">
           <div>
             <div className="text-sm font-semibold tracking-tight">Trading Journal</div>
-            <div className="font-mono text-[11px] text-muted">PHASE 0 FOUNDATION</div>
+            <div className="font-mono text-[11px] text-muted">PHASE 1A CORE</div>
           </div>
         </div>
 

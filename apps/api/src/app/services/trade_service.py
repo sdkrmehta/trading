@@ -1,0 +1,806 @@
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from decimal import Decimal
+from typing import Any
+
+from bson import ObjectId
+from pymongo.errors import DuplicateKeyError
+
+from app.core.decimal_utils import decimal_to_str, to_decimal, to_decimal128
+from app.models.plan import ChecklistResponseItem
+from app.models.trade import (
+    ExecutionInput,
+    ExecutionPublic,
+    ManualTradeCreateRequest,
+    PostTradeReview,
+    PsychologyReport,
+    TradeCommentCreateRequest,
+    TradeCommentPublic,
+    TradeListResponse,
+    TradeRoundTripPublic,
+    TradeTagItem,
+    TradeUpdateRequest,
+)
+from app.services.account_service import DomainError, get_user_account, parse_oid
+from app.services.audit_service import record_audit_event
+from app.services.instrument_service import get_instrument_for_user
+from app.services.ledger_engine import (
+    CALCULATION_VERSION,
+    ReconstructedRoundTrip,
+    compute_r_multiple,
+    reconstruct_roundtrips,
+)
+from app.services.strategy_service import get_user_strategy
+
+
+def execution_doc_to_public(doc: dict[str, Any]) -> ExecutionPublic:
+    return ExecutionPublic(
+        id=str(doc["_id"]),
+        account_id=str(doc["account_id"]),
+        instrument_id=str(doc["instrument_id"]),
+        symbol=doc["symbol"],
+        side=doc["side"],
+        deal_entry_type=doc["deal_entry_type"],
+        qty=doc["qty"],
+        price=doc["price"],
+        commission=doc.get("commission", "0"),
+        swap=doc.get("swap", "0"),
+        other_fees=doc.get("other_fees", "0"),
+        taxes=doc.get("taxes", "0"),
+        broker_reported_pnl=doc.get("broker_reported_pnl"),
+        currency=doc["currency"],
+        event_time=doc["event_time"],
+        provenance=doc["provenance"],
+        position_key=doc.get("position_key"),
+        note=doc.get("note", ""),
+    )
+
+
+def roundtrip_doc_to_public(doc: dict[str, Any]) -> TradeRoundTripPublic:
+    psych = doc.get("psychology") or {}
+    review = doc.get("post_trade_review") or {}
+    return TradeRoundTripPublic(
+        id=str(doc["_id"]),
+        user_id=str(doc["user_id"]),
+        account_id=str(doc["account_id"]),
+        instrument_id=str(doc["instrument_id"]),
+        symbol=doc["symbol"],
+        asset_class=doc["asset_class"],
+        accounting_mode=doc["accounting_mode"],
+        cost_basis_method=doc["cost_basis_method"],
+        direction=doc["direction"],
+        status=doc["status"],
+        open_time=doc["open_time"],
+        close_time=doc.get("close_time"),
+        hold_duration_seconds=doc.get("hold_duration_seconds"),
+        total_entry_qty=doc["total_entry_qty"],
+        total_exit_qty=doc["total_exit_qty"],
+        remaining_qty=doc["remaining_qty"],
+        avg_entry_price=doc["avg_entry_price"],
+        avg_exit_price=doc.get("avg_exit_price"),
+        planned_stop=doc.get("planned_stop"),
+        planned_target=doc.get("planned_target"),
+        initial_planned_risk=doc.get("initial_planned_risk"),
+        gross_pnl=doc["gross_pnl"],
+        commission=doc["commission"],
+        swap_financing=doc["swap_financing"],
+        other_fees=doc["other_fees"],
+        taxes=doc["taxes"],
+        net_pnl=doc["net_pnl"],
+        broker_reported_pnl=doc.get("broker_reported_pnl"),
+        r_multiple=doc.get("r_multiple"),
+        is_breakeven=bool(doc.get("is_breakeven", False)),
+        currency=doc["currency"],
+        provenance=doc["provenance"],
+        has_user_overrides=bool(doc.get("has_user_overrides", False)),
+        calculation_version=doc.get("calculation_version", CALCULATION_VERSION),
+        trade_plan_id=str(doc["trade_plan_id"]) if doc.get("trade_plan_id") is not None else None,
+        strategy_id=str(doc["strategy_id"]) if doc.get("strategy_id") is not None else None,
+        strategy_version=doc.get("strategy_version"),
+        setup=doc.get("setup", ""),
+        timeframe=doc.get("timeframe", ""),
+        notes=doc.get("notes", ""),
+        tags=[TradeTagItem(**t) for t in doc.get("tags", [])],
+        checklist_responses=[
+            ChecklistResponseItem(**c) for c in doc.get("checklist_responses", [])
+        ],
+        psychology=PsychologyReport(**psych),
+        post_trade_review=PostTradeReview(**review),
+        in_trade_comments=[
+            TradeCommentPublic(**c) for c in doc.get("in_trade_comments", [])
+        ],
+        execution_ids=[str(eid) for eid in doc.get("execution_ids", [])],
+        screenshot_count=int(doc.get("screenshot_count", 0)),
+        created_at=doc["created_at"],
+        updated_at=doc["updated_at"],
+    )
+
+
+async def _upsert_tag_definitions(
+    db: Any,
+    *,
+    user_id: ObjectId,
+    tags: list[TradeTagItem],
+) -> None:
+    now = datetime.now(UTC)
+    for tag in tags:
+        clean_val = tag.value.strip()
+        if not clean_val:
+            continue
+        existing = await db["tag_definitions"].find_one(
+            {"user_id": user_id, "tag_type": tag.tag_type, "value": clean_val}
+        )
+        if existing is None:
+            try:
+                await db["tag_definitions"].insert_one(
+                    {
+                        "user_id": user_id,
+                        "tag_type": tag.tag_type,
+                        "value": clean_val,
+                        "created_at": now,
+                    }
+                )
+            except DuplicateKeyError:
+                continue
+
+
+def _build_execution_docs(
+    *,
+    user_id: ObjectId,
+    account: dict[str, Any],
+    instrument: dict[str, Any],
+    inputs: list[ExecutionInput],
+    position_key: str | None,
+) -> list[dict[str, Any]]:
+    now = datetime.now(UTC)
+    docs: list[dict[str, Any]] = []
+    for item in inputs:
+        event_time = item.event_time
+        if event_time.tzinfo is None:
+            event_time = event_time.replace(tzinfo=UTC)
+        docs.append(
+            {
+                "_id": ObjectId(),
+                "user_id": user_id,
+                "account_id": account["_id"],
+                "instrument_id": instrument["_id"],
+                "symbol": instrument["canonical_symbol"],
+                "side": item.side,
+                "deal_entry_type": item.deal_entry_type,
+                "qty": to_decimal128(item.qty),
+                "price": to_decimal128(item.price),
+                "commission": to_decimal128(item.commission),
+                "swap": to_decimal128(item.swap),
+                "other_fees": to_decimal128(item.other_fees),
+                "taxes": to_decimal128(item.taxes),
+                "broker_reported_pnl": (
+                    to_decimal128(item.broker_reported_pnl)
+                    if item.broker_reported_pnl is not None
+                    else None
+                ),
+                "currency": account["account_currency"],
+                "event_time": event_time,
+                "provenance": "manual",
+                "position_key": position_key,
+                "note": item.note.strip(),
+                "created_at": now,
+            }
+        )
+    return docs
+
+
+def _roundtrip_fields_from_reconstructed(
+    rt: ReconstructedRoundTrip,
+    *,
+    initial_planned_risk: Decimal | None,
+) -> dict[str, Any]:
+    r_mult = compute_r_multiple(
+        net_pnl=rt.net_pnl,
+        initial_planned_risk=initial_planned_risk,
+        status=rt.status,
+    )
+    return {
+        "direction": rt.direction,
+        "status": rt.status,
+        "open_time": rt.open_time,
+        "close_time": rt.close_time,
+        "hold_duration_seconds": rt.hold_duration_seconds,
+        "total_entry_qty": to_decimal128(rt.total_entry_qty),
+        "total_exit_qty": to_decimal128(rt.total_exit_qty),
+        "remaining_qty": to_decimal128(rt.remaining_qty),
+        "avg_entry_price": to_decimal128(rt.avg_entry_price),
+        "avg_exit_price": (
+            to_decimal128(rt.avg_exit_price) if rt.avg_exit_price is not None else None
+        ),
+        "gross_pnl": to_decimal128(rt.gross_pnl),
+        "commission": to_decimal128(rt.commission),
+        "swap_financing": to_decimal128(rt.swap_financing),
+        "other_fees": to_decimal128(rt.other_fees),
+        "taxes": to_decimal128(rt.taxes),
+        "net_pnl": to_decimal128(rt.net_pnl),
+        "broker_reported_pnl": (
+            to_decimal128(rt.broker_reported_pnl)
+            if rt.broker_reported_pnl is not None
+            else None
+        ),
+        "r_multiple": to_decimal128(r_mult) if r_mult is not None else None,
+        "is_breakeven": rt.is_breakeven,
+        "execution_ids": [ObjectId(eid) for eid in rt.execution_ids],
+        "position_key": rt.position_key,
+        "calculation_version": CALCULATION_VERSION,
+    }
+
+
+def _synthesize_quick_executions(payload: ManualTradeCreateRequest) -> list[ExecutionInput]:
+    if payload.direction is None or payload.qty is None or payload.entry_price is None:
+        raise DomainError(
+            "Provide either explicit executions or direction, qty, entry_price, and open_time",
+            status_code=422,
+        )
+    if payload.open_time is None:
+        raise DomainError("open_time is required for manual trade entry", status_code=422)
+
+    open_side = "buy" if payload.direction == "long" else "sell"
+    close_side = "sell" if payload.direction == "long" else "buy"
+
+    has_exit = payload.exit_price is not None
+    if has_exit and payload.close_time is None:
+        raise DomainError("close_time is required when exit_price is provided", status_code=422)
+    if payload.close_time is not None and payload.close_time < payload.open_time:
+        raise DomainError("close_time cannot be earlier than open_time", status_code=422)
+
+    if not has_exit:
+        return [
+            ExecutionInput(
+                side=open_side,
+                deal_entry_type="in",
+                qty=payload.qty,
+                price=payload.entry_price,
+                commission=payload.commission,
+                swap=payload.swap,
+                other_fees=payload.other_fees,
+                taxes=payload.taxes,
+                event_time=payload.open_time,
+                note="Manual open fill",
+            )
+        ]
+
+    if payload.exit_price is None or payload.close_time is None:
+        raise DomainError("exit_price and close_time must both be provided", status_code=422)
+    return [
+        ExecutionInput(
+            side=open_side,
+            deal_entry_type="in",
+            qty=payload.qty,
+            price=payload.entry_price,
+            event_time=payload.open_time,
+            note="Manual entry fill",
+        ),
+        ExecutionInput(
+            side=close_side,
+            deal_entry_type="out",
+            qty=payload.qty,
+            price=payload.exit_price,
+            commission=payload.commission,
+            swap=payload.swap,
+            other_fees=payload.other_fees,
+            taxes=payload.taxes,
+            event_time=payload.close_time,
+            note="Manual exit fill",
+        ),
+    ]
+
+
+async def create_manual_trade(
+    db: Any,
+    *,
+    user_id: ObjectId,
+    payload: ManualTradeCreateRequest,
+    request_id: str | None,
+    ip_hash: str | None,
+) -> TradeRoundTripPublic:
+    account = await get_user_account(db, user_id=user_id, account_id=payload.account_id)
+    instrument = await get_instrument_for_user(
+        db, user_id=user_id, instrument_id=payload.instrument_id
+    )
+
+    strategy_oid: ObjectId | None = None
+    strategy_version: int | None = None
+    if payload.strategy_id:
+        strat = await get_user_strategy(db, user_id=user_id, strategy_id=payload.strategy_id)
+        strategy_oid = strat["_id"]
+        strategy_version = int(strat["version"])
+
+    plan_oid: ObjectId | None = None
+    if payload.trade_plan_id:
+        plan_oid = parse_oid(payload.trade_plan_id, "trade_plan_id")
+        plan_doc = await db["trade_plans"].find_one({"_id": plan_oid, "user_id": user_id})
+        if plan_doc is None:
+            raise DomainError("Linked trade_plan_id not found", status_code=404)
+
+    exec_inputs = (
+        payload.executions if payload.executions else _synthesize_quick_executions(payload)
+    )
+    trade_oid = ObjectId()
+    pos_key = f"manual:{trade_oid}" if account["accounting_mode"] == "hedging" else None
+    exec_docs = _build_execution_docs(
+        user_id=user_id,
+        account=account,
+        instrument=instrument,
+        inputs=exec_inputs,
+        position_key=pos_key,
+    )
+
+    try:
+        reconstructed = reconstruct_roundtrips(
+            exec_docs,
+            contract_size=to_decimal(instrument["contract_size"]),
+            accounting_mode=account["accounting_mode"],
+            cost_basis_method=account["cost_basis_method"],
+        )
+    except ValueError as exc:
+        raise DomainError(str(exc), status_code=422) from exc
+
+    if not reconstructed:
+        raise DomainError("Could not reconstruct a trade from executions", status_code=422)
+
+    for doc in exec_docs:
+        await db["executions"].insert_one(doc)
+
+    clean_tags = [
+        TradeTagItem(tag_type=t.tag_type, value=t.value.strip(), source=t.source)
+        for t in payload.tags
+        if t.value.strip()
+    ]
+    await _upsert_tag_definitions(db, user_id=user_id, tags=clean_tags)
+
+    now = datetime.now(UTC)
+    created_docs: list[dict[str, Any]] = []
+    for idx, rt in enumerate(reconstructed):
+        rt_id = trade_oid if idx == 0 else ObjectId()
+        metrics_fields = _roundtrip_fields_from_reconstructed(
+            rt,
+            initial_planned_risk=payload.initial_planned_risk,
+        )
+        rt_doc: dict[str, Any] = {
+            "_id": rt_id,
+            "user_id": user_id,
+            "account_id": account["_id"],
+            "instrument_id": instrument["_id"],
+            "symbol": instrument["canonical_symbol"],
+            "asset_class": instrument["asset_class"],
+            "accounting_mode": account["accounting_mode"],
+            "cost_basis_method": account["cost_basis_method"],
+            **metrics_fields,
+            "planned_stop": (
+                to_decimal128(payload.planned_stop) if payload.planned_stop is not None else None
+            ),
+            "planned_target": (
+                to_decimal128(payload.planned_target)
+                if payload.planned_target is not None
+                else None
+            ),
+            "initial_planned_risk": (
+                to_decimal128(payload.initial_planned_risk)
+                if payload.initial_planned_risk is not None
+                else None
+            ),
+            "currency": account["account_currency"],
+            "provenance": "manual",
+            "has_user_overrides": False,
+            "trade_plan_id": plan_oid if idx == 0 else None,
+            "strategy_id": strategy_oid,
+            "strategy_version": strategy_version,
+            "setup": payload.setup.strip(),
+            "timeframe": payload.timeframe.strip(),
+            "notes": payload.notes.strip() if idx == 0 else "",
+            "tags": [t.model_dump() for t in clean_tags],
+            "checklist_responses": [c.model_dump() for c in payload.checklist_responses],
+            "psychology": PsychologyReport().model_dump(),
+            "post_trade_review": PostTradeReview().model_dump(),
+            "in_trade_comments": [],
+            "screenshot_count": 0,
+            "created_at": now,
+            "updated_at": now,
+        }
+        await db["positions_roundtrips"].insert_one(rt_doc)
+        created_docs.append(rt_doc)
+
+    primary = created_docs[0]
+    if plan_oid is not None:
+        await db["trade_plans"].update_one(
+            {"_id": plan_oid, "user_id": user_id},
+            {"$set": {"trade_id": primary["_id"], "status": "taken", "updated_at": now}},
+        )
+
+    await record_audit_event(
+        db,
+        user_id=user_id,
+        action="trade.manual_created",
+        resource_type="position_roundtrip",
+        resource_id=str(primary["_id"]),
+        request_id=request_id,
+        ip_hash=ip_hash,
+        metadata={
+            "symbol": primary["symbol"],
+            "accounting_mode": account["accounting_mode"],
+            "executions_count": len(exec_docs),
+            "roundtrips_created": len(created_docs),
+        },
+    )
+    return roundtrip_doc_to_public(primary)
+
+
+async def get_trade_detail(
+    db: Any,
+    *,
+    user_id: ObjectId,
+    trade_id: str,
+) -> tuple[TradeRoundTripPublic, list[ExecutionPublic]]:
+    oid = parse_oid(trade_id, "trade_id")
+    doc = await db["positions_roundtrips"].find_one({"_id": oid, "user_id": user_id})
+    if doc is None:
+        raise DomainError("Trade not found", status_code=404)
+
+    exec_ids = doc.get("execution_ids", [])
+    executions: list[dict[str, Any]] = []
+    if exec_ids:
+        executions = (
+            await db["executions"]
+            .find({"_id": {"$in": exec_ids}, "user_id": user_id})
+            .sort("event_time", 1)
+            .to_list(length=500)
+        )
+    return roundtrip_doc_to_public(doc), [execution_doc_to_public(e) for e in executions]
+
+
+async def list_trades(
+    db: Any,
+    *,
+    user_id: ObjectId,
+    account_id: str | None = None,
+    symbol: str | None = None,
+    direction: str | None = None,
+    status_filter: str | None = None,
+    strategy_id: str | None = None,
+    tag_value: str | None = None,
+    date_from: datetime | None = None,
+    date_to: datetime | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> TradeListResponse:
+    query: dict[str, Any] = {"user_id": user_id}
+    if account_id:
+        query["account_id"] = parse_oid(account_id, "account_id")
+    if symbol:
+        query["symbol"] = symbol.strip().upper()
+    if direction:
+        query["direction"] = direction
+    if status_filter:
+        query["status"] = status_filter
+    if strategy_id:
+        query["strategy_id"] = parse_oid(strategy_id, "strategy_id")
+    if tag_value:
+        query["tags.value"] = tag_value.strip()
+    if date_from or date_to:
+        time_cond: dict[str, Any] = {}
+        if date_from:
+            time_cond["$gte"] = date_from
+        if date_to:
+            time_cond["$lte"] = date_to
+        query["open_time"] = time_cond
+
+    total = await db["positions_roundtrips"].count_documents(query)
+    docs = (
+        await db["positions_roundtrips"]
+        .find(query)
+        .sort("open_time", -1)
+        .skip(offset)
+        .limit(limit)
+        .to_list(length=limit)
+    )
+    return TradeListResponse(
+        items=[roundtrip_doc_to_public(d) for d in docs],
+        total=total,
+    )
+
+
+async def update_trade(
+    db: Any,
+    *,
+    user_id: ObjectId,
+    trade_id: str,
+    payload: TradeUpdateRequest,
+    request_id: str | None,
+    ip_hash: str | None,
+) -> TradeRoundTripPublic:
+    oid = parse_oid(trade_id, "trade_id")
+    existing = await db["positions_roundtrips"].find_one({"_id": oid, "user_id": user_id})
+    if existing is None:
+        raise DomainError("Trade not found", status_code=404)
+
+    updates: dict[str, Any] = {}
+    changed_fields: list[str] = []
+
+    if payload.strategy_id is not None:
+        changed_fields.append("strategy_id")
+        if payload.strategy_id == "":
+            updates["strategy_id"] = None
+            updates["strategy_version"] = None
+        else:
+            strat = await get_user_strategy(db, user_id=user_id, strategy_id=payload.strategy_id)
+            updates["strategy_id"] = strat["_id"]
+            updates["strategy_version"] = int(strat["version"])
+
+    for text_field in ("setup", "timeframe", "notes"):
+        val = getattr(payload, text_field)
+        if val is not None:
+            updates[text_field] = val.strip()
+            changed_fields.append(text_field)
+
+    for dec_field in ("planned_stop", "planned_target", "initial_planned_risk"):
+        val = getattr(payload, dec_field)
+        if val is not None:
+            updates[dec_field] = to_decimal128(val)
+            changed_fields.append(dec_field)
+
+    if payload.initial_planned_risk is not None:
+        r_mult = compute_r_multiple(
+            net_pnl=to_decimal(existing["net_pnl"]),
+            initial_planned_risk=payload.initial_planned_risk,
+            status=existing["status"],
+        )
+        updates["r_multiple"] = to_decimal128(r_mult) if r_mult is not None else None
+
+    if payload.tags is not None:
+        clean_tags = [
+            TradeTagItem(tag_type=t.tag_type, value=t.value.strip(), source=t.source)
+            for t in payload.tags
+            if t.value.strip()
+        ]
+        await _upsert_tag_definitions(db, user_id=user_id, tags=clean_tags)
+        updates["tags"] = [t.model_dump() for t in clean_tags]
+        changed_fields.append("tags")
+
+    if payload.checklist_responses is not None:
+        updates["checklist_responses"] = [c.model_dump() for c in payload.checklist_responses]
+        changed_fields.append("checklist_responses")
+
+    if payload.psychology is not None:
+        updates["psychology"] = payload.psychology.model_dump()
+        changed_fields.append("psychology")
+
+    if payload.post_trade_review is not None:
+        updates["post_trade_review"] = payload.post_trade_review.model_dump()
+        changed_fields.append("post_trade_review")
+
+    if not updates:
+        return roundtrip_doc_to_public(existing)
+
+    if existing.get("provenance") != "manual" and any(
+        f in changed_fields for f in ("planned_stop", "planned_target", "initial_planned_risk")
+    ):
+        updates["has_user_overrides"] = True
+
+    updates["updated_at"] = datetime.now(UTC)
+    await db["positions_roundtrips"].update_one(
+        {"_id": oid, "user_id": user_id},
+        {"$set": updates},
+    )
+    updated = await db["positions_roundtrips"].find_one({"_id": oid, "user_id": user_id})
+    if updated is None:
+        raise DomainError("Trade not found", status_code=404)
+
+    await record_audit_event(
+        db,
+        user_id=user_id,
+        action="trade.updated",
+        resource_type="position_roundtrip",
+        resource_id=trade_id,
+        request_id=request_id,
+        ip_hash=ip_hash,
+        metadata={"changed_fields": changed_fields},
+    )
+    return roundtrip_doc_to_public(updated)
+
+
+async def add_execution_to_manual_trade(
+    db: Any,
+    *,
+    user_id: ObjectId,
+    trade_id: str,
+    payload: ExecutionInput,
+    request_id: str | None,
+    ip_hash: str | None,
+) -> TradeRoundTripPublic:
+    oid = parse_oid(trade_id, "trade_id")
+    existing = await db["positions_roundtrips"].find_one({"_id": oid, "user_id": user_id})
+    if existing is None:
+        raise DomainError("Trade not found", status_code=404)
+    if existing.get("provenance") != "manual":
+        raise DomainError(
+            "Cannot manually append executions to a broker-synced trade",
+            status_code=409,
+        )
+
+    account = await get_user_account(
+        db, user_id=user_id, account_id=str(existing["account_id"])
+    )
+    instrument = await get_instrument_for_user(
+        db, user_id=user_id, instrument_id=str(existing["instrument_id"])
+    )
+
+    prior_execs = (
+        await db["executions"]
+        .find({"_id": {"$in": existing.get("execution_ids", [])}, "user_id": user_id})
+        .to_list(length=500)
+    )
+    new_exec_docs = _build_execution_docs(
+        user_id=user_id,
+        account=account,
+        instrument=instrument,
+        inputs=[payload],
+        position_key=existing.get("position_key"),
+    )
+    all_execs = [*prior_execs, *new_exec_docs]
+
+    try:
+        reconstructed = reconstruct_roundtrips(
+            all_execs,
+            contract_size=to_decimal(instrument["contract_size"]),
+            accounting_mode=account["accounting_mode"],
+            cost_basis_method=account["cost_basis_method"],
+        )
+    except ValueError as exc:
+        raise DomainError(str(exc), status_code=422) from exc
+
+    if not reconstructed:
+        raise DomainError("Execution failed round-trip reconstruction", status_code=422)
+
+    for doc in new_exec_docs:
+        await db["executions"].insert_one(doc)
+
+    now = datetime.now(UTC)
+    risk = (
+        to_decimal(existing["initial_planned_risk"])
+        if existing.get("initial_planned_risk") is not None
+        else None
+    )
+    first_fields = _roundtrip_fields_from_reconstructed(reconstructed[0], initial_planned_risk=risk)
+    first_fields["updated_at"] = now
+    await db["positions_roundtrips"].update_one(
+        {"_id": oid, "user_id": user_id},
+        {"$set": first_fields},
+    )
+
+    for extra_rt in reconstructed[1:]:
+        extra_fields = _roundtrip_fields_from_reconstructed(extra_rt, initial_planned_risk=None)
+        await db["positions_roundtrips"].insert_one(
+            {
+                "_id": ObjectId(),
+                "user_id": user_id,
+                "account_id": account["_id"],
+                "instrument_id": instrument["_id"],
+                "symbol": instrument["canonical_symbol"],
+                "asset_class": instrument["asset_class"],
+                "accounting_mode": account["accounting_mode"],
+                "cost_basis_method": account["cost_basis_method"],
+                **extra_fields,
+                "planned_stop": None,
+                "planned_target": None,
+                "initial_planned_risk": None,
+                "currency": account["account_currency"],
+                "provenance": "manual",
+                "has_user_overrides": False,
+                "trade_plan_id": None,
+                "strategy_id": existing.get("strategy_id"),
+                "strategy_version": existing.get("strategy_version"),
+                "setup": existing.get("setup", ""),
+                "timeframe": existing.get("timeframe", ""),
+                "notes": "Reversal leg created from netting execution",
+                "tags": existing.get("tags", []),
+                "checklist_responses": [],
+                "psychology": PsychologyReport().model_dump(),
+                "post_trade_review": PostTradeReview().model_dump(),
+                "in_trade_comments": [],
+                "screenshot_count": 0,
+                "created_at": now,
+                "updated_at": now,
+            }
+        )
+
+    updated = await db["positions_roundtrips"].find_one({"_id": oid, "user_id": user_id})
+    if updated is None:
+        raise DomainError("Trade not found", status_code=404)
+    await record_audit_event(
+        db,
+        user_id=user_id,
+        action="trade.execution_added",
+        resource_type="position_roundtrip",
+        resource_id=trade_id,
+        request_id=request_id,
+        ip_hash=ip_hash,
+        metadata={
+            "side": payload.side,
+            "qty": decimal_to_str(payload.qty),
+            "price": decimal_to_str(payload.price),
+        },
+    )
+    return roundtrip_doc_to_public(updated)
+
+
+async def add_in_trade_comment(
+    db: Any,
+    *,
+    user_id: ObjectId,
+    trade_id: str,
+    payload: TradeCommentCreateRequest,
+) -> TradeRoundTripPublic:
+    oid = parse_oid(trade_id, "trade_id")
+    existing = await db["positions_roundtrips"].find_one({"_id": oid, "user_id": user_id})
+    if existing is None:
+        raise DomainError("Trade not found", status_code=404)
+
+    now = datetime.now(UTC)
+    ev_time = payload.event_time or now
+    if ev_time.tzinfo is None:
+        ev_time = ev_time.replace(tzinfo=UTC)
+
+    comment_doc = {
+        "id": str(ObjectId()),
+        "event_type": payload.event_type,
+        "comment": payload.comment.strip(),
+        "event_time": ev_time,
+        "created_at": now,
+    }
+    comments = [*list(existing.get("in_trade_comments", [])), comment_doc]
+    await db["positions_roundtrips"].update_one(
+        {"_id": oid, "user_id": user_id},
+        {"$set": {"in_trade_comments": comments, "updated_at": now}},
+    )
+    updated = await db["positions_roundtrips"].find_one({"_id": oid, "user_id": user_id})
+    if updated is None:
+        raise DomainError("Trade not found", status_code=404)
+    return roundtrip_doc_to_public(updated)
+
+
+async def delete_manual_trade(
+    db: Any,
+    *,
+    user_id: ObjectId,
+    trade_id: str,
+    request_id: str | None,
+    ip_hash: str | None,
+) -> None:
+    oid = parse_oid(trade_id, "trade_id")
+    existing = await db["positions_roundtrips"].find_one({"_id": oid, "user_id": user_id})
+    if existing is None:
+        raise DomainError("Trade not found", status_code=404)
+    if existing.get("provenance") != "manual":
+        raise DomainError("Only manual trades can be deleted directly", status_code=409)
+
+    await db["positions_roundtrips"].delete_one({"_id": oid, "user_id": user_id})
+    for ex_id in existing.get("execution_ids", []):
+        await db["executions"].delete_one({"_id": ex_id, "user_id": user_id})
+
+    await record_audit_event(
+        db,
+        user_id=user_id,
+        action="trade.deleted",
+        resource_type="position_roundtrip",
+        resource_id=trade_id,
+        request_id=request_id,
+        ip_hash=ip_hash,
+        metadata={"symbol": existing["symbol"]},
+    )
+
+
+async def list_user_tags(db: Any, *, user_id: ObjectId) -> list[dict[str, str]]:
+    docs = (
+        await db["tag_definitions"]
+        .find({"user_id": user_id})
+        .sort("value", 1)
+        .to_list(length=500)
+    )
+    return [{"tag_type": d["tag_type"], "value": d["value"]} for d in docs]

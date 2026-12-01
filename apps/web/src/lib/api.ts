@@ -1,8 +1,35 @@
 import type {
+  AccountingMode,
+  AccountStatus,
+  AccountType,
+  AssetClass,
   AuditLogList,
   AuthStatus,
+  CalendarMonthResponse,
+  CashMovement,
+  CashMovementType,
+  ChecklistItemDef,
+  ChecklistResponseItem,
+  CostBasisMethod,
   HealthStatus,
+  Instrument,
+  JournalEntry,
+  JournalSession,
+  MediaAsset,
+  PlanStatus,
+  PostTradeReview,
+  ProfitCalcMode,
+  PsychologyReport,
   ReadinessStatus,
+  ScreenshotStage,
+  StrategyPlaybook,
+  TradeDetailResponse,
+  TradeDirection,
+  TradeListResponse,
+  TradePlan,
+  TradeRoundTrip,
+  TradeTagItem,
+  TradingAccount,
   UserPreferences,
   UserProfile,
 } from "./types";
@@ -18,11 +45,12 @@ export class ApiError extends Error {
 }
 
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const isFormData = typeof FormData !== "undefined" && init?.body instanceof FormData;
   const response = await fetch(`/api/v1${path}`, {
     ...init,
     credentials: "include",
     headers: {
-      "Content-Type": "application/json",
+      ...(isFormData ? {} : { "Content-Type": "application/json" }),
       ...(init?.headers ?? {}),
     },
   });
@@ -46,6 +74,7 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   return body as T;
 }
 
+// --- Auth & Health ---
 export function getAuthStatus(): Promise<AuthStatus> {
   return requestJson<AuthStatus>("/auth/status", { cache: "no-store" });
 }
@@ -105,3 +134,416 @@ export function getAuditLogs(limit = 20, offset = 0): Promise<AuditLogList> {
     cache: "no-store",
   });
 }
+
+// --- Accounts ---
+export function listAccounts(): Promise<TradingAccount[]> {
+  return requestJson<TradingAccount[]>("/accounts", { cache: "no-store" });
+}
+
+export function createAccount(payload: {
+  account_name: string;
+  broker?: string;
+  account_type?: AccountType;
+  account_currency?: string;
+  timezone?: string;
+  starting_balance?: string;
+  accounting_mode?: AccountingMode;
+  cost_basis_method?: CostBasisMethod;
+}): Promise<TradingAccount> {
+  return requestJson<TradingAccount>("/accounts", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateAccount(
+  accountId: string,
+  payload: {
+    account_name?: string;
+    timezone?: string;
+    starting_balance?: string;
+    accounting_mode?: AccountingMode;
+    cost_basis_method?: CostBasisMethod;
+    status?: AccountStatus;
+  }
+): Promise<TradingAccount> {
+  return requestJson<TradingAccount>(`/accounts/${accountId}`, {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
+// --- Instruments ---
+export function listInstruments(query?: string): Promise<Instrument[]> {
+  const qs = query ? `?q=${encodeURIComponent(query)}` : "";
+  return requestJson<Instrument[]>(`/instruments${qs}`, { cache: "no-store" });
+}
+
+export function createCustomInstrument(payload: {
+  canonical_symbol: string;
+  display_name: string;
+  aliases?: string[];
+  asset_class: AssetClass;
+  quote_currency: string;
+  base_currency?: string;
+  exchange?: string;
+  contract_size: string;
+  pip_size: string;
+  tick_size: string;
+  qty_precision?: number;
+  price_precision?: number;
+  profit_calc_mode?: ProfitCalcMode;
+  trading_timezone?: string;
+}): Promise<Instrument> {
+  return requestJson<Instrument>("/instruments", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+// --- Strategies / Playbooks ---
+export function listStrategies(includeHistory = false): Promise<StrategyPlaybook[]> {
+  return requestJson<StrategyPlaybook[]>(
+    `/strategies?include_history=${includeHistory ? "true" : "false"}`,
+    { cache: "no-store" }
+  );
+}
+
+export function createStrategy(payload: {
+  name: string;
+  description?: string;
+  entry_rules?: string[];
+  exit_rules?: string[];
+  invalidation_rules?: string[];
+  checklist_items?: ChecklistItemDef[];
+  preferred_market_conditions?: string[];
+  preferred_timeframes?: string[];
+}): Promise<StrategyPlaybook> {
+  return requestJson<StrategyPlaybook>("/strategies", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateStrategy(
+  strategyId: string,
+  payload: {
+    name?: string;
+    description?: string;
+    entry_rules?: string[];
+    exit_rules?: string[];
+    invalidation_rules?: string[];
+    checklist_items?: ChecklistItemDef[];
+    is_active?: boolean;
+  }
+): Promise<StrategyPlaybook> {
+  return requestJson<StrategyPlaybook>(`/strategies/${strategyId}`, {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
+// --- Pre-Trade Plans ---
+export function listPlans(status?: PlanStatus): Promise<TradePlan[]> {
+  const qs = status ? `?status=${encodeURIComponent(status)}` : "";
+  return requestJson<TradePlan[]>(`/plans${qs}`, { cache: "no-store" });
+}
+
+export function createPlan(payload: {
+  account_id: string;
+  instrument_id: string;
+  strategy_id?: string | null;
+  side: TradeDirection;
+  thesis: string;
+  market_context?: string;
+  setup?: string;
+  entry_trigger?: string;
+  invalidation?: string;
+  skip_criteria?: string;
+  planned_entry?: string | null;
+  planned_stop?: string | null;
+  planned_target?: string | null;
+  planned_risk_amount?: string | null;
+  planned_size?: string | null;
+  checklist_responses?: ChecklistResponseItem[];
+  status?: PlanStatus;
+}): Promise<TradePlan> {
+  return requestJson<TradePlan>("/plans", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updatePlan(
+  planId: string,
+  payload: {
+    status?: PlanStatus;
+    thesis?: string;
+  }
+): Promise<TradePlan> {
+  return requestJson<TradePlan>(`/plans/${planId}`, {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function convertPlanToTrade(
+  planId: string,
+  payload: {
+    qty?: string;
+    entry_price?: string;
+    exit_price?: string | null;
+    open_time: string;
+    close_time?: string | null;
+    commission?: string;
+    swap?: string;
+    other_fees?: string;
+    taxes?: string;
+    notes?: string;
+  }
+): Promise<TradeRoundTrip> {
+  return requestJson<TradeRoundTrip>(`/plans/${planId}/convert-to-trade`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+// --- Trades ---
+export function listTrades(params?: {
+  account_id?: string;
+  symbol?: string;
+  direction?: TradeDirection | "";
+  status?: "open" | "closed" | "";
+  strategy_id?: string;
+  tag?: string;
+  limit?: number;
+  offset?: number;
+}): Promise<TradeListResponse> {
+  const sp = new URLSearchParams();
+  if (params?.account_id) sp.set("account_id", params.account_id);
+  if (params?.symbol) sp.set("symbol", params.symbol);
+  if (params?.direction) sp.set("direction", params.direction);
+  if (params?.status) sp.set("status", params.status);
+  if (params?.strategy_id) sp.set("strategy_id", params.strategy_id);
+  if (params?.tag) sp.set("tag", params.tag);
+  if (params?.limit) sp.set("limit", String(params.limit));
+  if (params?.offset) sp.set("offset", String(params.offset));
+  const qs = sp.toString();
+  return requestJson<TradeListResponse>(`/trades${qs ? `?${qs}` : ""}`, { cache: "no-store" });
+}
+
+export function getTradeDetail(tradeId: string): Promise<TradeDetailResponse> {
+  return requestJson<TradeDetailResponse>(`/trades/${tradeId}`, { cache: "no-store" });
+}
+
+export function createManualTrade(payload: {
+  account_id: string;
+  instrument_id: string;
+  direction?: TradeDirection;
+  qty?: string;
+  entry_price?: string;
+  exit_price?: string | null;
+  open_time?: string;
+  close_time?: string | null;
+  commission?: string;
+  swap?: string;
+  other_fees?: string;
+  taxes?: string;
+  executions?: Array<{
+    side: "buy" | "sell";
+    deal_entry_type: "in" | "out" | "inout" | "out_by";
+    qty: string;
+    price: string;
+    commission?: string;
+    swap?: string;
+    other_fees?: string;
+    taxes?: string;
+    event_time: string;
+    note?: string;
+  }>;
+  strategy_id?: string | null;
+  planned_stop?: string | null;
+  planned_target?: string | null;
+  initial_planned_risk?: string | null;
+  setup?: string;
+  timeframe?: string;
+  notes?: string;
+  tags?: TradeTagItem[];
+}): Promise<TradeRoundTrip> {
+  return requestJson<TradeRoundTrip>("/trades/manual", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateTrade(
+  tradeId: string,
+  payload: {
+    strategy_id?: string | null;
+    setup?: string;
+    timeframe?: string;
+    planned_stop?: string | null;
+    planned_target?: string | null;
+    initial_planned_risk?: string | null;
+    notes?: string;
+    tags?: TradeTagItem[];
+    checklist_responses?: ChecklistResponseItem[];
+    psychology?: PsychologyReport;
+    post_trade_review?: PostTradeReview;
+  }
+): Promise<TradeRoundTrip> {
+  return requestJson<TradeRoundTrip>(`/trades/${tradeId}`, {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function addTradeExecution(
+  tradeId: string,
+  payload: {
+    side: "buy" | "sell";
+    deal_entry_type: "in" | "out";
+    qty: string;
+    price: string;
+    commission?: string;
+    swap?: string;
+    other_fees?: string;
+    taxes?: string;
+    event_time: string;
+    note?: string;
+  }
+): Promise<TradeRoundTrip> {
+  return requestJson<TradeRoundTrip>(`/trades/${tradeId}/executions`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function addTradeComment(
+  tradeId: string,
+  payload: {
+    event_type: "management" | "stop_move" | "partial_exit" | "add_on" | "missed_action" | "note";
+    comment: string;
+  }
+): Promise<TradeRoundTrip> {
+  return requestJson<TradeRoundTrip>(`/trades/${tradeId}/comments`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteManualTrade(tradeId: string): Promise<void> {
+  return requestJson<void>(`/trades/${tradeId}`, { method: "DELETE" });
+}
+
+// --- Media Screenshots ---
+export function listMedia(params: {
+  trade_id?: string;
+  trade_plan_id?: string;
+  journal_entry_id?: string;
+}): Promise<MediaAsset[]> {
+  const sp = new URLSearchParams();
+  if (params.trade_id) sp.set("trade_id", params.trade_id);
+  if (params.trade_plan_id) sp.set("trade_plan_id", params.trade_plan_id);
+  if (params.journal_entry_id) sp.set("journal_entry_id", params.journal_entry_id);
+  return requestJson<MediaAsset[]>(`/media?${sp.toString()}`, { cache: "no-store" });
+}
+
+export function uploadScreenshot(payload: {
+  file: File;
+  stage: ScreenshotStage;
+  trade_id?: string;
+  trade_plan_id?: string;
+  journal_entry_id?: string;
+  timeframe?: string;
+  caption?: string;
+}): Promise<MediaAsset> {
+  const form = new FormData();
+  form.append("file", payload.file);
+  form.append("stage", payload.stage);
+  if (payload.trade_id) form.append("trade_id", payload.trade_id);
+  if (payload.trade_plan_id) form.append("trade_plan_id", payload.trade_plan_id);
+  if (payload.journal_entry_id) form.append("journal_entry_id", payload.journal_entry_id);
+  if (payload.timeframe) form.append("timeframe", payload.timeframe);
+  if (payload.caption) form.append("caption", payload.caption);
+  return requestJson<MediaAsset>("/media/upload", {
+    method: "POST",
+    body: form,
+  });
+}
+
+export function deleteMedia(mediaId: string): Promise<void> {
+  return requestJson<void>(`/media/${mediaId}`, { method: "DELETE" });
+}
+
+// --- Journal & Calendar ---
+export function listJournalEntries(dateFrom?: string, dateTo?: string): Promise<JournalEntry[]> {
+  const sp = new URLSearchParams();
+  if (dateFrom) sp.set("date_from", dateFrom);
+  if (dateTo) sp.set("date_to", dateTo);
+  const qs = sp.toString();
+  return requestJson<JournalEntry[]>(`/journal${qs ? `?${qs}` : ""}`, { cache: "no-store" });
+}
+
+export function upsertJournalEntry(payload: {
+  date: string;
+  session: JournalSession;
+  account_ids?: string[];
+  preparation?: string;
+  watchlist_notes?: string;
+  market_conditions?: string;
+  session_plan?: string;
+  emotional_state?: string;
+  fatigue_level?: number | null;
+  daily_review?: string;
+  lessons?: string;
+  tomorrows_focus?: string;
+  daily_loss_limit?: string | null;
+  max_trades_limit?: number | null;
+  rule_violations?: string[];
+  pre_market_checklist_done?: boolean;
+  post_market_review_done?: boolean;
+}): Promise<JournalEntry> {
+  return requestJson<JournalEntry>("/journal", {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function getCalendarMonth(params: {
+  year: number;
+  month: number;
+  account_id?: string;
+  timezone?: string;
+}): Promise<CalendarMonthResponse> {
+  const sp = new URLSearchParams({
+    year: String(params.year),
+    month: String(params.month),
+  });
+  if (params.account_id) sp.set("account_id", params.account_id);
+  if (params.timezone) sp.set("timezone", params.timezone);
+  return requestJson<CalendarMonthResponse>(`/calendar?${sp.toString()}`, { cache: "no-store" });
+}
+
+// --- Cash Movements ---
+export function listCashMovements(accountId?: string): Promise<CashMovement[]> {
+  const qs = accountId ? `?account_id=${encodeURIComponent(accountId)}` : "";
+  return requestJson<CashMovement[]>(`/cash-movements${qs}`, { cache: "no-store" });
+}
+
+export function createCashMovement(payload: {
+  account_id: string;
+  movement_type: CashMovementType;
+  amount: string;
+  currency: string;
+  event_time: string;
+  notes?: string;
+}): Promise<CashMovement> {
+  return requestJson<CashMovement>("/cash-movements", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export const EXPORT_TRADES_CSV_URL = "/api/v1/exports/trades.csv";
+export const EXPORT_BACKUP_JSON_URL = "/api/v1/exports/backup.json";

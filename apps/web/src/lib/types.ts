@@ -55,3 +55,345 @@ export interface AuditLogList {
   items: AuditLogItem[];
   total: number;
 }
+
+export type AccountType = "live" | "demo" | "paper" | "manual";
+export type AccountingMode = "hedging" | "netting";
+export type CostBasisMethod = "weighted_avg" | "fifo";
+export type AccountStatus = "active" | "archived";
+
+export interface TradingAccount {
+  id: string;
+  user_id: string;
+  account_name: string;
+  broker: string;
+  account_type: AccountType;
+  account_currency: string;
+  timezone: string;
+  starting_balance: string;
+  accounting_mode: AccountingMode;
+  cost_basis_method: CostBasisMethod;
+  external_account_id: string | null;
+  status: AccountStatus;
+  created_at: string;
+  updated_at: string;
+}
+
+export type AssetClass =
+  | "forex"
+  | "cfd"
+  | "stocks_etfs"
+  | "futures"
+  | "options"
+  | "crypto_spot"
+  | "crypto_derivatives"
+  | "commodities_indices";
+
+export type ProfitCalcMode =
+  | "forex"
+  | "cfd"
+  | "futures"
+  | "stock"
+  | "option"
+  | "crypto_spot"
+  | "crypto_perp";
+
+export interface Instrument {
+  id: string;
+  canonical_symbol: string;
+  display_name: string;
+  aliases: string[];
+  asset_class: AssetClass;
+  quote_currency: string;
+  base_currency: string | null;
+  exchange: string;
+  contract_size: string;
+  pip_size: string;
+  tick_size: string;
+  qty_precision: number;
+  price_precision: number;
+  profit_calc_mode: ProfitCalcMode;
+  trading_timezone: string;
+  scope: "global" | "user";
+  user_id: string | null;
+  created_at: string;
+}
+
+export interface ChecklistItemDef {
+  id: string;
+  label: string;
+  required: boolean;
+}
+
+export interface StrategyPlaybook {
+  id: string;
+  user_id: string;
+  strategy_key: string;
+  version: number;
+  is_active: boolean;
+  name: string;
+  description: string;
+  entry_rules: string[];
+  exit_rules: string[];
+  invalidation_rules: string[];
+  checklist_items: ChecklistItemDef[];
+  preferred_market_conditions: string[];
+  preferred_timeframes: string[];
+  created_at: string;
+}
+
+export type PlanStatus = "draft" | "watching" | "taken" | "skipped" | "expired";
+export type TradeDirection = "long" | "short";
+
+export interface ChecklistResponseItem {
+  item_id: string;
+  label_snapshot: string;
+  checked: boolean;
+  note: string;
+}
+
+export interface TradePlan {
+  id: string;
+  user_id: string;
+  account_id: string;
+  instrument_id: string;
+  symbol: string;
+  strategy_id: string | null;
+  strategy_version: number | null;
+  trade_id: string | null;
+  side: TradeDirection;
+  thesis: string;
+  market_context: string;
+  setup: string;
+  entry_trigger: string;
+  invalidation: string;
+  skip_criteria: string;
+  planned_entry: string | null;
+  planned_stop: string | null;
+  planned_target: string | null;
+  planned_risk_amount: string | null;
+  planned_size: string | null;
+  expected_r: string | null;
+  checklist_responses: ChecklistResponseItem[];
+  status: PlanStatus;
+  created_at: string;
+  updated_at: string;
+}
+
+export type TagType =
+  | "setup"
+  | "session"
+  | "mistake"
+  | "emotion"
+  | "market_regime"
+  | "catalyst"
+  | "custom";
+
+export interface TradeTagItem {
+  tag_type: TagType;
+  value: string;
+  source?: "user" | "ai";
+}
+
+export interface PsychologyReport {
+  emotion_pre: string;
+  emotion_during: string;
+  emotion_post: string;
+  confidence_score: number | null;
+  fatigue_level: number | null;
+  rule_followed: boolean | null;
+  psychology_notes: string;
+}
+
+export interface PostTradeReview {
+  execution_grade: "A" | "B" | "C" | "D" | "F" | null;
+  plan_adherence: "followed" | "partial" | "violated" | "no_plan" | null;
+  exit_quality: "planned" | "early" | "late" | "stopped" | "manual" | null;
+  what_went_well: string;
+  what_failed: string;
+  lesson: string;
+  next_action: string;
+}
+
+export interface TradeComment {
+  id: string;
+  event_type: string;
+  comment: string;
+  event_time: string;
+  created_at: string;
+}
+
+export interface TradeExecution {
+  id: string;
+  account_id: string;
+  instrument_id: string;
+  symbol: string;
+  side: "buy" | "sell";
+  deal_entry_type: "in" | "out" | "inout" | "out_by";
+  qty: string;
+  price: string;
+  commission: string;
+  swap: string;
+  other_fees: string;
+  taxes: string;
+  broker_reported_pnl: string | null;
+  currency: string;
+  event_time: string;
+  provenance: "manual" | "csv" | "broker";
+  position_key: string | null;
+  note: string;
+}
+
+export interface TradeRoundTrip {
+  id: string;
+  user_id: string;
+  account_id: string;
+  instrument_id: string;
+  symbol: string;
+  asset_class: string;
+  accounting_mode: AccountingMode;
+  cost_basis_method: CostBasisMethod;
+  direction: TradeDirection;
+  status: "open" | "closed";
+  open_time: string;
+  close_time: string | null;
+  hold_duration_seconds: number | null;
+  total_entry_qty: string;
+  total_exit_qty: string;
+  remaining_qty: string;
+  avg_entry_price: string;
+  avg_exit_price: string | null;
+  planned_stop: string | null;
+  planned_target: string | null;
+  initial_planned_risk: string | null;
+  gross_pnl: string;
+  commission: string;
+  swap_financing: string;
+  other_fees: string;
+  taxes: string;
+  net_pnl: string;
+  broker_reported_pnl: string | null;
+  r_multiple: string | null;
+  is_breakeven: boolean;
+  currency: string;
+  provenance: "manual" | "csv" | "broker";
+  has_user_overrides: boolean;
+  calculation_version: string;
+  trade_plan_id: string | null;
+  strategy_id: string | null;
+  strategy_version: number | null;
+  setup: string;
+  timeframe: string;
+  notes: string;
+  tags: TradeTagItem[];
+  checklist_responses: ChecklistResponseItem[];
+  psychology: PsychologyReport;
+  post_trade_review: PostTradeReview;
+  in_trade_comments: TradeComment[];
+  execution_ids: string[];
+  screenshot_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TradeDetailResponse {
+  trade: TradeRoundTrip;
+  executions: TradeExecution[];
+}
+
+export interface TradeListResponse {
+  items: TradeRoundTrip[];
+  total: number;
+}
+
+export type ScreenshotStage = "pre_trade" | "entry" | "in_trade" | "exit" | "post_trade";
+
+export interface MediaAsset {
+  id: string;
+  user_id: string;
+  trade_id: string | null;
+  trade_plan_id: string | null;
+  journal_entry_id: string | null;
+  strategy_id: string | null;
+  stage: ScreenshotStage;
+  timeframe: string;
+  caption: string;
+  mime_type: string;
+  width: number;
+  height: number;
+  size_bytes: number;
+  sha256_hash: string;
+  exif_stripped: boolean;
+  original_url: string;
+  thumbnail_url: string;
+  created_at: string;
+}
+
+export type JournalSession = "pre_market" | "asia" | "london" | "new_york" | "daily" | "other";
+
+export interface JournalEntry {
+  id: string;
+  user_id: string;
+  date: string;
+  session: JournalSession;
+  account_ids: string[];
+  preparation: string;
+  watchlist_notes: string;
+  market_conditions: string;
+  session_plan: string;
+  emotional_state: string;
+  fatigue_level: number | null;
+  daily_review: string;
+  lessons: string;
+  tomorrows_focus: string;
+  daily_loss_limit: string | null;
+  max_trades_limit: number | null;
+  rule_violations: string[];
+  pre_market_checklist_done: boolean;
+  post_market_review_done: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CalendarDaySummary {
+  date: string;
+  trade_count: number;
+  win_count: number;
+  loss_count: number;
+  breakeven_count: number;
+  gross_pnl: string;
+  net_pnl: string;
+  daily_r: string | null;
+  screenshot_count: number;
+  rule_violation_count: number;
+  has_journal_entry: boolean;
+  trade_ids: string[];
+}
+
+export interface CalendarMonthResponse {
+  year: number;
+  month: number;
+  timezone: string;
+  total_trades: number;
+  total_net_pnl: string;
+  days: CalendarDaySummary[];
+}
+
+export type CashMovementType =
+  | "deposit"
+  | "withdrawal"
+  | "dividend"
+  | "fee_adjustment"
+  | "interest";
+
+export interface CashMovement {
+  id: string;
+  user_id: string;
+  account_id: string;
+  movement_type: CashMovementType;
+  amount: string;
+  currency: string;
+  event_time: string;
+  provenance: string;
+  notes: string;
+  created_at: string;
+}

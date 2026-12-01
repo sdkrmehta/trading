@@ -58,7 +58,14 @@ async function proxyRequest(
   }
 
   const responseHeaders = new Headers();
-  const passThroughHeaders = ["content-type", "cache-control", "x-request-id", "retry-after"];
+  const passThroughHeaders = [
+    "content-type",
+    "content-disposition",
+    "content-length",
+    "cache-control",
+    "x-request-id",
+    "retry-after",
+  ];
   for (const name of passThroughHeaders) {
     const value = upstream.headers.get(name);
     if (value) {
