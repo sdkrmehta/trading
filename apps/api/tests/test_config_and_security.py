@@ -17,6 +17,7 @@ from app.core.security import SecretBox
 def test_production_rejects_placeholder_secrets_and_wildcard_cors() -> None:
     with pytest.raises(ValidationError):
         Settings(
+            _env_file=None,  # type: ignore[call-arg]
             app_env="production",
             session_secret="dev-only-insecure-session-secret-change-me-32chars",
             credentials_encryption_key="bG9jYWwtZGV2LWZlcm5ldC1rZXktMzItYnl0ZXMtMDA=",
@@ -25,6 +26,7 @@ def test_production_rejects_placeholder_secrets_and_wildcard_cors() -> None:
 
     with pytest.raises(ValidationError):
         Settings(
+            _env_file=None,  # type: ignore[call-arg]
             app_env="staging",
             session_secret="a" * 40,
             credentials_encryption_key="cmVhbC1zdGFnaW5nLTMyLWJ5dGUtZmVybmV0LWtleQ==",
@@ -35,6 +37,7 @@ def test_production_rejects_placeholder_secrets_and_wildcard_cors() -> None:
 def test_production_accepts_strong_config_and_enforces_secure_cookies() -> None:
     prod_key = Fernet.generate_key().decode("utf-8")
     settings = Settings(
+        _env_file=None,  # type: ignore[call-arg]
         app_env="production",
         session_secret="strong-production-random-session-secret-64-chars-xyz",
         credentials_encryption_key=prod_key,

@@ -2,6 +2,7 @@ import type {
   AccountingMode,
   AccountStatus,
   AccountType,
+  AnalyticsOverviewResponse,
   AssetClass,
   AuditLogList,
   AuthStatus,
@@ -29,10 +30,13 @@ import type {
   ProfitCalcMode,
   PsychologyReport,
   ReadinessStatus,
+  RiskExecutionAnalyticsResponse,
   ScreenshotStage,
   StatementExpectedTotals,
+  StrategyAnalyticsResponse,
   StrategyPlaybook,
   SyncJob,
+  TimeAnalyticsResponse,
   TradeDetailResponse,
   TradeDirection,
   TradeListResponse,
@@ -672,4 +676,67 @@ export function revokeExnessCredentials(accountId: string): Promise<ExnessAccoun
 
 export function getDataQualityDashboard(): Promise<DataQualityDashboard> {
   return requestJson<DataQualityDashboard>("/quality", { cache: "no-store" });
+}
+
+// --- Phase 3 Analytics ---
+export interface AnalyticsFilterParams {
+  account_id?: string;
+  symbol?: string;
+  asset_class?: string;
+  direction?: TradeDirection | "";
+  strategy_id?: string;
+  setup?: string;
+  tag?: string;
+  provenance?: string;
+  date_from?: string;
+  date_to?: string;
+  timezone?: string;
+}
+
+function buildAnalyticsQuery(filters?: AnalyticsFilterParams): string {
+  if (!filters) return "";
+  const sp = new URLSearchParams();
+  for (const [key, val] of Object.entries(filters)) {
+    if (val) {
+      sp.set(key, String(val));
+    }
+  }
+  const qs = sp.toString();
+  return qs ? `?${qs}` : "";
+}
+
+export function getAnalyticsOverview(
+  filters?: AnalyticsFilterParams
+): Promise<AnalyticsOverviewResponse> {
+  return requestJson<AnalyticsOverviewResponse>(
+    `/analytics/overview${buildAnalyticsQuery(filters)}`,
+    { cache: "no-store" }
+  );
+}
+
+export function getAnalyticsStrategies(
+  filters?: AnalyticsFilterParams
+): Promise<StrategyAnalyticsResponse> {
+  return requestJson<StrategyAnalyticsResponse>(
+    `/analytics/strategies${buildAnalyticsQuery(filters)}`,
+    { cache: "no-store" }
+  );
+}
+
+export function getAnalyticsTime(
+  filters?: AnalyticsFilterParams
+): Promise<TimeAnalyticsResponse> {
+  return requestJson<TimeAnalyticsResponse>(
+    `/analytics/time${buildAnalyticsQuery(filters)}`,
+    { cache: "no-store" }
+  );
+}
+
+export function getAnalyticsRiskExecution(
+  filters?: AnalyticsFilterParams
+): Promise<RiskExecutionAnalyticsResponse> {
+  return requestJson<RiskExecutionAnalyticsResponse>(
+    `/analytics/risk-execution${buildAnalyticsQuery(filters)}`,
+    { cache: "no-store" }
+  );
 }

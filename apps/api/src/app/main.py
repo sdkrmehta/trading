@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse
 
 from app.api.routes import (
     accounts,
+    analytics,
     audit,
     auth,
     cash,
@@ -152,6 +153,7 @@ def create_app(
     app.include_router(exports.router, prefix="/api/v1")
     app.include_router(imports.router, prefix="/api/v1")
     app.include_router(exness.router, prefix="/api/v1")
+    app.include_router(analytics.router, prefix="/api/v1")
     return app
 
 

@@ -15,7 +15,7 @@ class Settings(BaseSettings):
     """Typed environment settings with strict staging/production guards."""
 
     model_config = SettingsConfigDict(
-        env_file=(".env", "../../.env"),
+        env_file=("../../.env", ".env"),
         env_file_encoding="utf-8",
         extra="ignore",
         case_sensitive=False,
@@ -86,8 +86,13 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_environment_guards(self) -> Settings:
-        # Validate encryption key format in all environments so misconfig fails fast.
+        # Allow dev-placeholder in local development without breaking fresh .env copies,
+        # while enforcing valid Fernet keys in staging/production and explicit keys.
         enc_key = self.credentials_encryption_key.get_secret_value().strip()
+        if self.app_env == "development" and enc_key.startswith("replace-with"):
+            enc_key = "bG9jYWwtZGV2LWZlcm5ldC1rZXktMzItYnl0ZXMtMDA="
+            self.credentials_encryption_key = SecretStr(enc_key)
+
         try:
             Fernet(enc_key.encode("utf-8"))
         except Exception as exc:

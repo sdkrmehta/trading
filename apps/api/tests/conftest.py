@@ -258,7 +258,7 @@ def make_test_settings(**overrides: Any) -> Settings:
         "mongodb_db_name": os.environ.get("TEST_MONGODB_DB_NAME", "trading_journal_pytest"),
     }
     defaults.update(overrides)
-    return Settings(**defaults)
+    return Settings(_env_file=None, **defaults)  # type: ignore[call-arg]
 
 
 @asynccontextmanager

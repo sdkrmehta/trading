@@ -3,9 +3,11 @@
 import Link from "next/link";
 import React, { useCallback, useEffect, useState } from "react";
 import { Plus } from "lucide-react";
+import { EquityCurveChart } from "@/components/AnalyticsCharts";
 import { AppShell } from "@/components/AppShell";
 import { LogTradeModal } from "@/components/LogTradeModal";
 import {
+  getAnalyticsOverview,
   listAccounts,
   listInstruments,
   listPlans,
@@ -13,6 +15,7 @@ import {
   listTrades,
 } from "@/lib/api";
 import type {
+  AnalyticsOverviewResponse,
   Instrument,
   StrategyPlaybook,
   TradePlan,
@@ -25,27 +28,28 @@ export default function OverviewPage() {
   const [instruments, setInstruments] = useState<Instrument[]>([]);
   const [strategies, setStrategies] = useState<StrategyPlaybook[]>([]);
   const [trades, setTrades] = useState<TradeRoundTrip[]>([]);
-  const [totalTrades, setTotalTrades] = useState(0);
   const [plans, setPlans] = useState<TradePlan[]>([]);
+  const [overview, setOverview] = useState<AnalyticsOverviewResponse | null>(null);
   const [logOpen, setLogOpen] = useState(false);
 
   const loadData = useCallback(async () => {
     try {
-      const [accts, insts, strats, trList, plList] = await Promise.all([
+      const [accts, insts, strats, trList, plList, ov] = await Promise.all([
         listAccounts(),
         listInstruments(),
         listStrategies(),
         listTrades({ limit: 8 }),
         listPlans(),
+        getAnalyticsOverview(),
       ]);
       setAccounts(accts);
       setInstruments(insts);
       setStrategies(strats);
       setTrades(trList.items);
-      setTotalTrades(trList.total);
       setPlans(plList);
+      setOverview(ov);
     } catch {
-      // Errors handled gracefully by empty workstation states
+      // Handled gracefully by empty workstation states
     }
   }, []);
 
@@ -53,11 +57,11 @@ export default function OverviewPage() {
     void loadData();
   }, [loadData]);
 
-  const openTradesCount = trades.filter((t) => t.status === "open").length;
-  const closedSample = trades.filter((t) => t.status === "closed");
+  const kpis = overview?.kpis;
   const activePlansCount = plans.filter(
     (p) => p.status === "watching" || p.status === "draft"
   ).length;
+  const netNum = kpis ? Number(kpis.net_pnl) : 0;
 
   return (
     <AppShell>
@@ -67,7 +71,8 @@ export default function OverviewPage() {
             <div>
               <h1 className="text-xl font-semibold tracking-tight">Workstation Overview</h1>
               <p className="mt-1 text-xs text-muted">
-                {user.display_name} &middot; Phase 1A Core Journal &middot; Timezone {user.timezone}
+                {user.display_name} &middot; Deterministic Metrics ({user.timezone}) &middot;{" "}
+                {activePlansCount} active plans
               </p>
             </div>
             <div className="flex flex-wrap gap-2">
@@ -80,10 +85,10 @@ export default function OverviewPage() {
                 <Plus className="h-3.5 w-3.5" /> Log Manual Trade
               </button>
               <Link
-                href="/plan"
+                href="/analytics"
                 className="rounded border border-border bg-surface px-3.5 py-1.5 text-xs font-medium text-ink hover:bg-elevated"
               >
-                Pre-Trade Plans
+                Full Analytics
               </Link>
               <Link
                 href="/connections"
@@ -96,46 +101,84 @@ export default function OverviewPage() {
 
           {accounts.length === 0 && (
             <div className="rounded-lg border border-accent/40 bg-accent/10 p-4 text-xs text-ink">
-              Start by creating your first manual or paper trading account under{" "}
+              Start by creating an account or connecting Exness under{" "}
               <Link href="/connections" className="font-semibold text-accent underline">
                 Connections &amp; Accounts
-              </Link>{" "}
-              (new manual accounts default to Hedging mode).
+              </Link>
+              .
+            </div>
+          )}
+
+          {overview?.assumptions.multi_currency_warning && (
+            <div className="rounded border border-loss/40 bg-loss/10 px-3 py-2 text-xs text-loss">
+              {overview.assumptions.multi_currency_warning}
             </div>
           )}
 
           <section className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
             <div className="rounded-lg border border-border bg-surface p-4">
-              <div className="text-xs uppercase tracking-wider text-muted">Accounts</div>
+              <div className="text-xs uppercase tracking-wider text-muted">Net Realized P&amp;L</div>
+              <div
+                className={`mt-2 font-mono text-2xl font-semibold ${
+                  netNum > 0 ? "text-gain" : netNum < 0 ? "text-loss" : "text-ink"
+                }`}
+              >
+                {kpis ? `${netNum > 0 ? "+" : ""}${kpis.net_pnl}` : "0"}
+              </div>
+              <div className="mt-1 font-mono text-[11px] text-muted">
+                Gross {kpis?.gross_pnl ?? "0"} &middot; Fees {kpis?.total_fees ?? "0"}
+              </div>
+            </div>
+
+            <div className="rounded-lg border border-border bg-surface p-4">
+              <div className="text-xs uppercase tracking-wider text-muted">Win Rate &amp; Sample</div>
               <div className="mt-2 font-mono text-2xl font-semibold text-ink">
-                {accounts.length}
+                {kpis?.win_rate_pct ? `${kpis.win_rate_pct}%` : "N/A"}
               </div>
-              <div className="mt-1 text-xs text-muted">Hedging &amp; Netting supported</div>
-            </div>
-
-            <div className="rounded-lg border border-border bg-surface p-4">
-              <div className="text-xs uppercase tracking-wider text-muted">Logged Trades</div>
-              <div className="mt-2 font-mono text-2xl font-semibold text-ink">{totalTrades}</div>
-              <div className="mt-1 text-xs text-muted">
-                {openTradesCount} open &middot; {closedSample.length} closed (recent)
+              <div className="mt-1 font-mono text-[11px] text-muted">
+                {kpis?.win_count ?? 0}W / {kpis?.loss_count ?? 0}L / {kpis?.breakeven_count ?? 0}BE
+                &middot; {kpis?.open_trades_count ?? 0} open
               </div>
             </div>
 
             <div className="rounded-lg border border-border bg-surface p-4">
-              <div className="text-xs uppercase tracking-wider text-muted">Active Trade Plans</div>
+              <div className="text-xs uppercase tracking-wider text-muted">
+                Profit Factor / Expectancy
+              </div>
               <div className="mt-2 font-mono text-2xl font-semibold text-ink">
-                {activePlansCount}
+                {kpis?.profit_factor ?? "N/A"}
               </div>
-              <div className="mt-1 text-xs text-muted">{strategies.length} active playbooks</div>
+              <div className="mt-1 font-mono text-[11px] text-muted">
+                Exp: {kpis?.expectancy ?? "N/A"} &middot; Avg R:{" "}
+                {kpis?.expectancy_r ? `${kpis.expectancy_r}R` : "N/A"}
+              </div>
             </div>
 
             <div className="rounded-lg border border-border bg-surface p-4">
-              <div className="text-xs uppercase tracking-wider text-muted">Analytics Gate</div>
-              <div className="mt-2 font-mono text-lg font-semibold text-accent">PHASE 3</div>
-              <div className="mt-1 text-xs text-muted">
-                Full Sharpe/SQN/drawdown engine next after Phase 1B &amp; 2
+              <div className="text-xs uppercase tracking-wider text-muted">Max Drawdown</div>
+              <div className="mt-2 font-mono text-2xl font-semibold text-loss">
+                {kpis?.max_drawdown ?? "0"}
+              </div>
+              <div className="mt-1 font-mono text-[11px] text-muted">
+                Best: {overview?.best_setup?.label ?? "—"} &middot; Worst:{" "}
+                {overview?.worst_setup?.label ?? "—"}
               </div>
             </div>
+          </section>
+
+          <section className="rounded-lg border border-border bg-surface p-4">
+            <div className="mb-2 flex items-center justify-between">
+              <h2 className="text-sm font-semibold">Realized Equity Curve</h2>
+              <span className="font-mono text-[11px] text-muted">
+                {overview?.assumptions.equity_curve_basis}
+              </span>
+            </div>
+            <EquityCurveChart
+              data={overview?.equity_curve ?? []}
+              showCashAdjusted={
+                overview?.equity_curve.some((pt) => pt.event_type === "cash_movement") ?? false
+              }
+            />
           </section>
 
           <section className="rounded-lg border border-border bg-surface">
@@ -167,9 +210,9 @@ export default function OverviewPage() {
                     </tr>
                   ) : (
                     trades.map((trade) => {
-                      const netNum = Number(trade.net_pnl);
+                      const tNet = Number(trade.net_pnl);
                       const pnlClass =
-                        netNum > 0 ? "text-gain" : netNum < 0 ? "text-loss" : "text-muted";
+                        tNet > 0 ? "text-gain" : tNet < 0 ? "text-loss" : "text-muted";
                       return (
                         <tr key={trade.id} className="hover:bg-elevated/50">
                           <td className="px-4 py-2 text-muted">
@@ -185,7 +228,7 @@ export default function OverviewPage() {
                           <td className="px-4 py-2 uppercase text-muted">{trade.direction}</td>
                           <td className="px-4 py-2 text-ink">{trade.total_entry_qty}</td>
                           <td className={`px-4 py-2 font-semibold ${pnlClass}`}>
-                            {netNum > 0 ? "+" : ""}
+                            {tNet > 0 ? "+" : ""}
                             {trade.net_pnl} {trade.currency}
                           </td>
                           <td className="px-4 py-2 text-muted">

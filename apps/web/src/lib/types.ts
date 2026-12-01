@@ -545,3 +545,123 @@ export interface DataQualityDashboard {
   unclassified_trades: number;
   sync_failures_count: number;
 }
+
+export interface AnalyticsAssumptions {
+  calculation_version: string;
+  display_timezone: string;
+  breakeven_rule: string;
+  equity_curve_basis: string;
+  sharpe_return_interval: string;
+  annualization_days: number;
+  risk_free_rate: string;
+  slippage_reference: string;
+  multi_currency_warning: string | null;
+  sample_warnings: string[];
+}
+
+export interface AnalyticsSummaryKPIs {
+  total_closed_trades: number;
+  open_trades_count: number;
+  win_count: number;
+  loss_count: number;
+  breakeven_count: number;
+  gross_pnl: string;
+  total_commission: string;
+  total_swap: string;
+  total_other_fees: string;
+  total_taxes: string;
+  total_fees: string;
+  net_pnl: string;
+  win_rate_pct: string | null;
+  profit_factor: string | null;
+  expectancy: string | null;
+  expectancy_r: string | null;
+  r_sample_count: number;
+  avg_win: string | null;
+  avg_loss: string | null;
+  largest_win: string | null;
+  largest_loss: string | null;
+  avg_hold_seconds: number | null;
+  max_drawdown: string;
+  max_drawdown_pct: string | null;
+  recovery_factor: string | null;
+  max_consecutive_wins: number;
+  max_consecutive_losses: number;
+  current_streak: number;
+  sharpe_ratio: string | null;
+  sortino_ratio: string | null;
+  trading_days_count: number;
+  sqn: string | null;
+  avg_execution_slippage: string | null;
+  slippage_sample_count: number;
+  currencies_present: string[];
+}
+
+export interface EquityCurvePoint {
+  index: number;
+  timestamp: string;
+  date_local: string;
+  trade_id: string | null;
+  symbol: string | null;
+  event_type: "trade" | "cash_movement";
+  delta_pnl: string;
+  cumulative_trading_pnl: string;
+  realized_equity: string;
+  cash_flow_delta: string;
+  cash_flow_adjusted_equity: string;
+  drawdown: string;
+  drawdown_pct: string | null;
+}
+
+export interface SliceBreakdownItem {
+  key: string;
+  label: string;
+  trade_count: number;
+  win_count: number;
+  loss_count: number;
+  breakeven_count: number;
+  win_rate_pct: string | null;
+  gross_pnl: string;
+  total_fees: string;
+  net_pnl: string;
+  profit_factor: string | null;
+  expectancy: string | null;
+  avg_r: string | null;
+  checklist_adherence_pct: string | null;
+  supporting_trade_ids: string[];
+}
+
+export interface AnalyticsOverviewResponse {
+  assumptions: AnalyticsAssumptions;
+  kpis: AnalyticsSummaryKPIs;
+  best_setup: SliceBreakdownItem | null;
+  worst_setup: SliceBreakdownItem | null;
+  equity_curve: EquityCurvePoint[];
+}
+
+export interface StrategyAnalyticsResponse {
+  assumptions: AnalyticsAssumptions;
+  by_strategy: SliceBreakdownItem[];
+  by_setup: SliceBreakdownItem[];
+  by_tag: SliceBreakdownItem[];
+}
+
+export interface TimeAnalyticsResponse {
+  assumptions: AnalyticsAssumptions;
+  by_hour: SliceBreakdownItem[];
+  by_weekday: SliceBreakdownItem[];
+  by_session: SliceBreakdownItem[];
+  by_hold_bucket: SliceBreakdownItem[];
+}
+
+export interface RiskExecutionAnalyticsResponse {
+  assumptions: AnalyticsAssumptions;
+  kpis: AnalyticsSummaryKPIs;
+  by_direction: SliceBreakdownItem[];
+  by_execution_grade: SliceBreakdownItem[];
+  by_plan_adherence: SliceBreakdownItem[];
+  by_account: SliceBreakdownItem[];
+  by_instrument: SliceBreakdownItem[];
+  by_asset_class: SliceBreakdownItem[];
+  by_provenance: SliceBreakdownItem[];
+}

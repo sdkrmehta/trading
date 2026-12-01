@@ -1,0 +1,216 @@
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from decimal import Decimal
+from typing import Any
+
+from bson import ObjectId
+
+from app.core.decimal_utils import to_decimal
+from app.models.analytics import (
+    AnalyticsOverviewResponse,
+    RiskExecutionAnalyticsResponse,
+    StrategyAnalyticsResponse,
+    TimeAnalyticsResponse,
+)
+from app.services.account_service import parse_oid
+from app.services.analytics_engine import (
+    build_overview_analytics,
+    build_risk_execution_analytics,
+    build_strategy_analytics,
+    build_time_analytics,
+    compute_equity_and_kpis,
+)
+
+
+async def _load_analytics_context(
+    db: Any,
+    *,
+    user_id: ObjectId,
+    account_id: str | None = None,
+    symbol: str | None = None,
+    asset_class: str | None = None,
+    direction: str | None = None,
+    strategy_id: str | None = None,
+    setup: str | None = None,
+    tag: str | None = None,
+    provenance: str | None = None,
+    date_from: datetime | None = None,
+    date_to: datetime | None = None,
+) -> dict[str, Any]:
+    trade_query: dict[str, Any] = {"user_id": user_id}
+    acct_oid: ObjectId | None = None
+    if account_id:
+        acct_oid = parse_oid(account_id, "account_id")
+        trade_query["account_id"] = acct_oid
+    if symbol:
+        trade_query["symbol"] = symbol.strip().upper()
+    if asset_class:
+        trade_query["asset_class"] = asset_class.strip()
+    if direction:
+        trade_query["direction"] = direction
+    if strategy_id:
+        trade_query["strategy_id"] = parse_oid(strategy_id, "strategy_id")
+    if setup:
+        trade_query["setup"] = setup.strip()
+    if tag:
+        trade_query["tags.value"] = tag.strip()
+    if provenance:
+        trade_query["provenance"] = provenance
+
+    if date_from or date_to:
+        dt_from = (
+            date_from.replace(tzinfo=UTC)
+            if date_from and date_from.tzinfo is None
+            else date_from
+        )
+        dt_to = date_to.replace(tzinfo=UTC) if date_to and date_to.tzinfo is None else date_to
+        time_cond: dict[str, Any] = {}
+        if dt_from:
+            time_cond["$gte"] = dt_from
+        if dt_to:
+            time_cond["$lte"] = dt_to
+        trade_query["close_time"] = time_cond
+
+    closed_query = {**trade_query, "status": "closed"}
+    open_query: dict[str, Any] = {"user_id": user_id, "status": "open"}
+    if acct_oid is not None:
+        open_query["account_id"] = acct_oid
+
+    closed_trades = await db["positions_roundtrips"].find(closed_query).to_list(length=50000)
+    open_count = await db["positions_roundtrips"].count_documents(open_query)
+
+    acct_query: dict[str, Any] = {"user_id": user_id}
+    if acct_oid is not None:
+        acct_query["_id"] = acct_oid
+    accounts = await db["broker_accounts"].find(acct_query).to_list(length=500)
+    starting_balance = sum(
+        (to_decimal(a.get("starting_balance", "0")) for a in accounts),
+        Decimal("0"),
+    )
+    account_names = {str(a["_id"]): str(a["account_name"]) for a in accounts}
+
+    cash_query: dict[str, Any] = {"user_id": user_id}
+    if acct_oid is not None:
+        cash_query["account_id"] = acct_oid
+    if date_from or date_to:
+        cash_time: dict[str, Any] = {}
+        if date_from:
+            cash_time["$gte"] = (
+                date_from.replace(tzinfo=UTC) if date_from.tzinfo is None else date_from
+            )
+        if date_to:
+            cash_time["$lte"] = date_to.replace(tzinfo=UTC) if date_to.tzinfo is None else date_to
+        cash_query["event_time"] = cash_time
+    cash_movements = await db["cash_movements"].find(cash_query).to_list(length=50000)
+
+    strategies = await db["strategies"].find({"user_id": user_id}).to_list(length=500)
+    strategy_names = {str(s["_id"]): str(s["name"]) for s in strategies}
+
+    plan_ids = [t["trade_plan_id"] for t in closed_trades if t.get("trade_plan_id") is not None]
+    planned_entries: dict[str, Decimal] = {}
+    if plan_ids:
+        plans = await db["trade_plans"].find(
+            {"_id": {"$in": plan_ids}, "user_id": user_id}
+        ).to_list(length=5000)
+        for p in plans:
+            if p.get("planned_entry") is not None:
+                planned_entries[str(p["_id"])] = to_decimal(p["planned_entry"])
+
+    return {
+        "closed_trades": closed_trades,
+        "open_trades_count": open_count,
+        "starting_balance": starting_balance,
+        "account_names": account_names,
+        "cash_movements": cash_movements,
+        "strategy_names": strategy_names,
+        "planned_entries": planned_entries,
+    }
+
+
+async def get_analytics_overview(
+    db: Any,
+    *,
+    user_id: ObjectId,
+    display_timezone: str,
+    **filters: Any,
+) -> AnalyticsOverviewResponse:
+    ctx = await _load_analytics_context(db, user_id=user_id, **filters)
+    return build_overview_analytics(
+        closed_trades=ctx["closed_trades"],
+        open_trades_count=ctx["open_trades_count"],
+        starting_balance=ctx["starting_balance"],
+        cash_movements=ctx["cash_movements"],
+        planned_entries_by_plan_id=ctx["planned_entries"],
+        display_timezone=display_timezone,
+    )
+
+
+async def get_analytics_strategies(
+    db: Any,
+    *,
+    user_id: ObjectId,
+    display_timezone: str,
+    **filters: Any,
+) -> StrategyAnalyticsResponse:
+    ctx = await _load_analytics_context(db, user_id=user_id, **filters)
+    _kpis, _curve, assumptions = compute_equity_and_kpis(
+        closed_trades=ctx["closed_trades"],
+        open_trades_count=ctx["open_trades_count"],
+        starting_balance=ctx["starting_balance"],
+        cash_movements=ctx["cash_movements"],
+        planned_entries_by_plan_id=ctx["planned_entries"],
+        display_timezone=display_timezone,
+    )
+    return build_strategy_analytics(
+        closed_trades=ctx["closed_trades"],
+        strategy_names_by_id=ctx["strategy_names"],
+        assumptions=assumptions,
+    )
+
+
+async def get_analytics_time(
+    db: Any,
+    *,
+    user_id: ObjectId,
+    display_timezone: str,
+    **filters: Any,
+) -> TimeAnalyticsResponse:
+    ctx = await _load_analytics_context(db, user_id=user_id, **filters)
+    _kpis, _curve, assumptions = compute_equity_and_kpis(
+        closed_trades=ctx["closed_trades"],
+        open_trades_count=ctx["open_trades_count"],
+        starting_balance=ctx["starting_balance"],
+        cash_movements=ctx["cash_movements"],
+        planned_entries_by_plan_id=ctx["planned_entries"],
+        display_timezone=display_timezone,
+    )
+    return build_time_analytics(
+        closed_trades=ctx["closed_trades"],
+        display_timezone=display_timezone,
+        assumptions=assumptions,
+    )
+
+
+async def get_analytics_risk_execution(
+    db: Any,
+    *,
+    user_id: ObjectId,
+    display_timezone: str,
+    **filters: Any,
+) -> RiskExecutionAnalyticsResponse:
+    ctx = await _load_analytics_context(db, user_id=user_id, **filters)
+    kpis, _curve, assumptions = compute_equity_and_kpis(
+        closed_trades=ctx["closed_trades"],
+        open_trades_count=ctx["open_trades_count"],
+        starting_balance=ctx["starting_balance"],
+        cash_movements=ctx["cash_movements"],
+        planned_entries_by_plan_id=ctx["planned_entries"],
+        display_timezone=display_timezone,
+    )
+    return build_risk_execution_analytics(
+        closed_trades=ctx["closed_trades"],
+        kpis=kpis,
+        account_names_by_id=ctx["account_names"],
+        assumptions=assumptions,
+    )
