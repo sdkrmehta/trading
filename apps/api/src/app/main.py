@@ -4,6 +4,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 
+import httpx
 import structlog
 from fastapi import FastAPI, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -18,6 +19,7 @@ from app.api.routes import (
     cash,
     exness,
     exports,
+    fx,
     health,
     imports,
     instruments,
@@ -47,6 +49,7 @@ def create_app(
     mongo_override: MongoManager | None = None,
     storage_override: ObjectStorageProtocol | None = None,
     ai_gateway_override: AIProviderProtocol | None = None,
+    fx_transport_override: httpx.AsyncBaseTransport | None = None,
 ) -> FastAPI:
     """Build and configure the FastAPI application."""
     settings = settings_override or get_settings()
@@ -97,6 +100,7 @@ def create_app(
     app.state.mongo = mongo_manager
     app.state.object_storage = object_storage
     app.state.ai_gateway = ai_gateway
+    app.state.fx_transport = fx_transport_override
     app.state.rate_limiter = rate_limiter
     app.state.indexes_ready = False
 
@@ -162,6 +166,7 @@ def create_app(
     app.include_router(analytics.router, prefix="/api/v1")
     app.include_router(ai.router, prefix="/api/v1")
     app.include_router(rules.router, prefix="/api/v1")
+    app.include_router(fx.router, prefix="/api/v1")
     return app
 
 

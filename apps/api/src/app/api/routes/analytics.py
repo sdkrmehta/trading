@@ -39,6 +39,8 @@ async def analytics_overview(
     date_from: datetime | None = Query(default=None),
     date_to: datetime | None = Query(default=None),
     timezone: str | None = Query(default=None),
+    reporting_currency: str | None = Query(default=None),
+    group_multi_leg: bool = Query(default=False),
     principal: AuthenticatedPrincipal = Depends(get_current_principal),
     db: Any = Depends(get_db),
 ) -> AnalyticsOverviewResponse:
@@ -56,6 +58,8 @@ async def analytics_overview(
         provenance=provenance,
         date_from=date_from,
         date_to=date_to,
+        reporting_currency=reporting_currency,
+        group_multi_leg=group_multi_leg,
     )
 
 
@@ -72,6 +76,8 @@ async def analytics_strategies(
     date_from: datetime | None = Query(default=None),
     date_to: datetime | None = Query(default=None),
     timezone: str | None = Query(default=None),
+    reporting_currency: str | None = Query(default=None),
+    group_multi_leg: bool = Query(default=False),
     principal: AuthenticatedPrincipal = Depends(get_current_principal),
     db: Any = Depends(get_db),
 ) -> StrategyAnalyticsResponse:
@@ -89,6 +95,8 @@ async def analytics_strategies(
         provenance=provenance,
         date_from=date_from,
         date_to=date_to,
+        reporting_currency=reporting_currency,
+        group_multi_leg=group_multi_leg,
     )
 
 
@@ -105,6 +113,8 @@ async def analytics_time(
     date_from: datetime | None = Query(default=None),
     date_to: datetime | None = Query(default=None),
     timezone: str | None = Query(default=None),
+    reporting_currency: str | None = Query(default=None),
+    group_multi_leg: bool = Query(default=False),
     principal: AuthenticatedPrincipal = Depends(get_current_principal),
     db: Any = Depends(get_db),
 ) -> TimeAnalyticsResponse:
@@ -122,6 +132,8 @@ async def analytics_time(
         provenance=provenance,
         date_from=date_from,
         date_to=date_to,
+        reporting_currency=reporting_currency,
+        group_multi_leg=group_multi_leg,
     )
 
 
@@ -138,6 +150,8 @@ async def analytics_risk_execution(
     date_from: datetime | None = Query(default=None),
     date_to: datetime | None = Query(default=None),
     timezone: str | None = Query(default=None),
+    reporting_currency: str | None = Query(default=None),
+    group_multi_leg: bool = Query(default=False),
     principal: AuthenticatedPrincipal = Depends(get_current_principal),
     db: Any = Depends(get_db),
 ) -> RiskExecutionAnalyticsResponse:
@@ -155,4 +169,6 @@ async def analytics_risk_execution(
         provenance=provenance,
         date_from=date_from,
         date_to=date_to,
+        reporting_currency=reporting_currency,
+        group_multi_leg=group_multi_leg,
     )

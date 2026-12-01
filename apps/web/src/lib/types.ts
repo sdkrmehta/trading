@@ -265,6 +265,15 @@ export interface TradeRoundTrip {
   planned_stop: string | null;
   planned_target: string | null;
   initial_planned_risk: string | null;
+  mae_price?: string | null;
+  mfe_price?: string | null;
+  mae_amount?: string | null;
+  mfe_amount?: string | null;
+  mae_r?: string | null;
+  mfe_r?: string | null;
+  strategy_group_id?: string | null;
+  strategy_group_name?: string | null;
+  strategy_group_type?: string | null;
   gross_pnl: string;
   commission: string;
   swap_financing: string;
@@ -561,6 +570,11 @@ export interface AnalyticsAssumptions {
   annualization_days: number;
   risk_free_rate: string;
   slippage_reference: string;
+  reporting_currency?: string | null;
+  fx_conversion_applied?: boolean;
+  fx_sources_used?: string[];
+  fx_missing_pairs?: string[];
+  multi_leg_grouping_applied?: boolean;
   multi_currency_warning: string | null;
   sample_warnings: string[];
 }
@@ -600,6 +614,10 @@ export interface AnalyticsSummaryKPIs {
   sqn: string | null;
   avg_execution_slippage: string | null;
   slippage_sample_count: number;
+  avg_mae_r?: string | null;
+  avg_mfe_r?: string | null;
+  avg_capture_efficiency_pct?: string | null;
+  excursion_sample_count?: number;
   currencies_present: string[];
 }
 
@@ -914,4 +932,44 @@ export interface CoachingLoopSummary {
   weekly_target_progress_pct: string | null;
   day_evaluations: DayRuleEvaluation[];
   action_items: string[];
+}
+
+export type FxSource = "manual" | "frankfurter";
+
+export interface FxRate {
+  id: string;
+  base_currency: string;
+  quote_currency: string;
+  rate: string;
+  rate_time: string;
+  source: FxSource;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface FxSyncResponse {
+  base_currency: string;
+  synced_count: number;
+  rates: FxRate[];
+}
+
+export type StrategyGroupType =
+  | "vertical_spread"
+  | "iron_condor"
+  | "straddle"
+  | "strangle"
+  | "calendar"
+  | "custom";
+
+export interface StrategyGroup {
+  id: string;
+  user_id: string;
+  name: string;
+  group_type: StrategyGroupType;
+  trade_ids: string[];
+  notes: string;
+  leg_count: number;
+  net_pnl: string;
+  created_at: string;
+  updated_at: string;
 }

@@ -65,6 +65,8 @@ function TradeDetailContent({ tradeId }: { tradeId: string }) {
   const [initialRisk, setInitialRisk] = useState("");
   const [plannedStop, setPlannedStop] = useState("");
   const [plannedTarget, setPlannedTarget] = useState("");
+  const [maePrice, setMaePrice] = useState("");
+  const [mfePrice, setMfePrice] = useState("");
   const [tagsRaw, setTagsRaw] = useState("");
   const [psychology, setPsychology] = useState<PsychologyReport>({
     emotion_pre: "",
@@ -100,6 +102,8 @@ function TradeDetailContent({ tradeId }: { tradeId: string }) {
       setInitialRisk(detail.trade.initial_planned_risk ?? "");
       setPlannedStop(detail.trade.planned_stop ?? "");
       setPlannedTarget(detail.trade.planned_target ?? "");
+      setMaePrice(detail.trade.mae_price ?? "");
+      setMfePrice(detail.trade.mfe_price ?? "");
       setTagsRaw(detail.trade.tags.map((t) => t.value).join(", "));
       setPsychology(detail.trade.psychology);
       setReview(detail.trade.post_trade_review);
@@ -131,6 +135,8 @@ function TradeDetailContent({ tradeId }: { tradeId: string }) {
         initial_planned_risk: initialRisk.trim() || null,
         planned_stop: plannedStop.trim() || null,
         planned_target: plannedTarget.trim() || null,
+        mae_price: maePrice.trim() || null,
+        mfe_price: mfePrice.trim() || null,
         tags: parsedTags,
         psychology,
         post_trade_review: review,
@@ -237,6 +243,11 @@ function TradeDetailContent({ tradeId }: { tradeId: string }) {
             <span className="rounded border border-border px-2 py-0.5 font-mono text-[11px] text-accent">
               PROVENANCE: {trade.provenance}
             </span>
+            {trade.strategy_group_name && (
+              <span className="rounded border border-accent/40 bg-accent/10 px-2 py-0.5 font-mono text-[11px] text-accent">
+                GROUP: {trade.strategy_group_name} ({trade.strategy_group_type})
+              </span>
+            )}
           </div>
         </div>
 
@@ -262,7 +273,7 @@ function TradeDetailContent({ tradeId }: { tradeId: string }) {
         </div>
       )}
 
-      <section className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+      <section className="grid gap-3 sm:grid-cols-2 lg:grid-cols-6">
         <div className="rounded-lg border border-border bg-surface p-3.5">
           <div className="text-[11px] uppercase text-muted">Net P&amp;L</div>
           <div
@@ -284,6 +295,12 @@ function TradeDetailContent({ tradeId }: { tradeId: string }) {
           <div className="text-[11px] uppercase text-muted">R-Multiple</div>
           <div className="mt-1 font-mono text-lg font-semibold text-ink">
             {trade.r_multiple ? `${trade.r_multiple}R` : "N/A"}
+          </div>
+        </div>
+        <div className="rounded-lg border border-border bg-surface p-3.5">
+          <div className="text-[11px] uppercase text-muted">MAE / MFE (R)</div>
+          <div className="mt-1 font-mono text-sm font-semibold text-ink">
+            {trade.mae_r ? `${trade.mae_r}R` : "—"} / {trade.mfe_r ? `${trade.mfe_r}R` : "—"}
           </div>
         </div>
         <div className="rounded-lg border border-border bg-surface p-3.5">
@@ -571,6 +588,35 @@ function TradeDetailContent({ tradeId }: { tradeId: string }) {
                 value={tagsRaw}
                 onChange={(e) => setTagsRaw(e.target.value)}
                 className="mt-1 w-full rounded border border-border bg-canvas px-2 py-1 text-xs"
+              />
+            </div>
+          </div>
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div>
+              <label htmlFor="trade-mae-price" className="block text-xs text-muted">
+                MAE Adverse Price (worst fill/wick)
+              </label>
+              <input
+                id="trade-mae-price"
+                type="text"
+                placeholder="Optional adverse price"
+                value={maePrice}
+                onChange={(e) => setMaePrice(e.target.value)}
+                className="mt-1 w-full rounded border border-border bg-canvas px-2 py-1 font-mono text-xs"
+              />
+            </div>
+            <div>
+              <label htmlFor="trade-mfe-price" className="block text-xs text-muted">
+                MFE Favorable Price (best price reached)
+              </label>
+              <input
+                id="trade-mfe-price"
+                type="text"
+                placeholder="Optional favorable price"
+                value={mfePrice}
+                onChange={(e) => setMfePrice(e.target.value)}
+                className="mt-1 w-full rounded border border-border bg-canvas px-2 py-1 font-mono text-xs"
               />
             </div>
           </div>

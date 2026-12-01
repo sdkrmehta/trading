@@ -8,14 +8,18 @@ import {
   getAiSettings,
   getAuditLogs,
   getReadiness,
+  listFxRates,
+  syncFxRates,
   testAiConnection,
   updateAiSettings,
   updateMe,
+  upsertFxRate,
 } from "@/lib/api";
 import type {
   AiProviderName,
   AiSettings,
   AuditLogItem,
+  FxRate,
   ReadinessStatus,
   ThemeMode,
   UserProfile,
@@ -54,15 +58,26 @@ function SettingsContent({
   const [aiError, setAiError] = useState<string | null>(null);
   const [aiBusy, setAiBusy] = useState(false);
 
+  // Phase 6 FX Reference Rates
+  const [fxRates, setFxRates] = useState<FxRate[]>([]);
+  const [fxBase, setFxBase] = useState("EUR");
+  const [fxQuote, setFxQuote] = useState("USD");
+  const [fxRateInput, setFxRateInput] = useState("");
+  const [fxBusy, setFxBusy] = useState(false);
+  const [fxMessage, setFxMessage] = useState<string | null>(null);
+  const [fxError, setFxError] = useState<string | null>(null);
+
   const loadDiagnostics = async () => {
     try {
-      const [ready, audits, aiCfg] = await Promise.all([
+      const [ready, audits, aiCfg, rates] = await Promise.all([
         getReadiness(),
         getAuditLogs(15, 0),
         getAiSettings().catch(() => null),
+        listFxRates().catch(() => []),
       ]);
       setReadiness(ready);
       setAuditItems(audits.items);
+      setFxRates(rates);
       if (aiCfg) {
         setAiSettings(aiCfg);
         setAiProvider(aiCfg.default_provider);
@@ -78,6 +93,45 @@ function SettingsContent({
   useEffect(() => {
     void loadDiagnostics();
   }, []);
+
+  const handleSaveFx = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!fxBase.trim() || !fxQuote.trim() || !fxRateInput.trim()) return;
+    setFxBusy(true);
+    setFxMessage(null);
+    setFxError(null);
+    try {
+      await upsertFxRate({
+        base_currency: fxBase.trim().toUpperCase(),
+        quote_currency: fxQuote.trim().toUpperCase(),
+        rate: fxRateInput.trim(),
+        source: "manual",
+      });
+      setFxRateInput("");
+      setFxMessage(`Saved FX rate ${fxBase.toUpperCase()}/${fxQuote.toUpperCase()}.`);
+      const refreshed = await listFxRates().catch(() => []);
+      setFxRates(refreshed);
+    } catch (err) {
+      setFxError(err instanceof ApiError ? err.message : "Failed to save FX rate");
+    } finally {
+      setFxBusy(false);
+    }
+  };
+
+  const handleSyncFx = async () => {
+    setFxBusy(true);
+    setFxMessage(null);
+    setFxError(null);
+    try {
+      const res = await syncFxRates(baseCurrency || "USD");
+      setFxRates(res.rates);
+      setFxMessage(`Synced ${res.synced_count} Frankfurter FX rates (base ${res.base_currency}).`);
+    } catch (err) {
+      setFxError(err instanceof ApiError ? err.message : "Failed to sync FX rates");
+    } finally {
+      setFxBusy(false);
+    }
+  };
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -460,6 +514,103 @@ function SettingsContent({
             Save AI Settings
           </button>
         </form>
+      </section>
+
+      <section className="space-y-4 rounded-lg border border-border bg-surface p-5">
+        <div className="flex flex-col justify-between gap-2 border-b border-border pb-3 sm:flex-row sm:items-center">
+          <div>
+            <h2 className="text-sm font-semibold">FX Reference Rates (Multi-Currency Analytics)</h2>
+            <p className="text-xs text-muted">
+              Sync ECB rates via Frankfurter or record manual historical overrides used for currency conversion.
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={fxBusy}
+            onClick={() => void handleSyncFx()}
+            className="rounded border border-border bg-canvas px-3 py-1.5 text-xs font-medium text-ink hover:bg-elevated disabled:opacity-50"
+          >
+            {fxBusy ? "Syncing..." : `Sync Frankfurter (${baseCurrency || "USD"})`}
+          </button>
+        </div>
+
+        {fxMessage && (
+          <div className="rounded border border-gain/40 bg-gain/10 px-3 py-2 text-xs text-gain">
+            {fxMessage}
+          </div>
+        )}
+        {fxError && (
+          <div role="alert" className="rounded border border-loss/40 bg-loss/10 px-3 py-2 text-xs text-loss">
+            {fxError}
+          </div>
+        )}
+
+        <form onSubmit={(e) => void handleSaveFx(e)} className="grid gap-3 sm:grid-cols-4">
+          <input
+            type="text"
+            aria-label="FX base currency"
+            placeholder="Base (e.g. EUR)"
+            value={fxBase}
+            onChange={(e) => setFxBase(e.target.value)}
+            className="rounded border border-border bg-canvas px-2.5 py-1.5 font-mono text-xs uppercase text-ink"
+          />
+          <input
+            type="text"
+            aria-label="FX quote currency"
+            placeholder="Quote (e.g. USD)"
+            value={fxQuote}
+            onChange={(e) => setFxQuote(e.target.value)}
+            className="rounded border border-border bg-canvas px-2.5 py-1.5 font-mono text-xs uppercase text-ink"
+          />
+          <input
+            type="text"
+            aria-label="FX exchange rate"
+            placeholder="Rate (e.g. 1.0950)"
+            value={fxRateInput}
+            onChange={(e) => setFxRateInput(e.target.value)}
+            className="rounded border border-border bg-canvas px-2.5 py-1.5 font-mono text-xs text-ink"
+          />
+          <button
+            type="submit"
+            disabled={fxBusy || !fxRateInput.trim()}
+            className="rounded-md bg-accent px-4 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-50"
+          >
+            Save Manual FX Rate
+          </button>
+        </form>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs">
+            <thead className="border-b border-border bg-elevated text-muted">
+              <tr>
+                <th className="px-3 py-2 font-medium">Pair</th>
+                <th className="px-3 py-2 font-medium">Rate</th>
+                <th className="px-3 py-2 font-medium">Source</th>
+                <th className="px-3 py-2 font-medium">Effective Time (UTC)</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-border font-mono">
+              {fxRates.length === 0 ? (
+                <tr>
+                  <td colSpan={4} className="px-3 py-3 text-center font-sans text-muted">
+                    No FX rates stored yet.
+                  </td>
+                </tr>
+              ) : (
+                fxRates.slice(0, 12).map((r) => (
+                  <tr key={r.id}>
+                    <td className="px-3 py-1.5 text-ink">
+                      {r.base_currency}/{r.quote_currency}
+                    </td>
+                    <td className="px-3 py-1.5 text-ink">{r.rate}</td>
+                    <td className="px-3 py-1.5 text-muted">{r.source}</td>
+                    <td className="px-3 py-1.5 text-muted">{r.rate_time}</td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
       </section>
 
       <section className="rounded-lg border border-border bg-surface">

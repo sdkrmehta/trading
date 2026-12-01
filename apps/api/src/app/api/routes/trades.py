@@ -19,6 +19,8 @@ from app.models.trade import (
     ExecutionInput,
     ExecutionPublic,
     ManualTradeCreateRequest,
+    StrategyGroupCreateRequest,
+    StrategyGroupPublic,
     TradeCommentCreateRequest,
     TradeListResponse,
     TradeRoundTripPublic,
@@ -28,8 +30,11 @@ from app.services.trade_service import (
     add_execution_to_manual_trade,
     add_in_trade_comment,
     create_manual_trade,
+    create_strategy_group,
     delete_manual_trade,
+    delete_strategy_group,
     get_trade_detail,
+    list_strategy_groups,
     list_trades,
     list_user_tags,
     update_trade,
@@ -80,6 +85,48 @@ async def get_tags(
     db: Any = Depends(get_db),
 ) -> list[dict[str, str]]:
     return await list_user_tags(db, user_id=principal.user_id)
+
+
+@router.get("/groups", response_model=list[StrategyGroupPublic])
+async def get_strategy_groups(
+    principal: AuthenticatedPrincipal = Depends(get_current_principal),
+    db: Any = Depends(get_db),
+) -> list[StrategyGroupPublic]:
+    return await list_strategy_groups(db, user_id=principal.user_id)
+
+
+@router.post("/groups", response_model=StrategyGroupPublic, status_code=status.HTTP_201_CREATED)
+async def post_strategy_group(
+    payload: StrategyGroupCreateRequest,
+    request: Request,
+    principal: AuthenticatedPrincipal = Depends(get_current_principal),
+    settings: Settings = Depends(get_app_settings),
+    db: Any = Depends(get_db),
+) -> StrategyGroupPublic:
+    return await create_strategy_group(
+        db,
+        user_id=principal.user_id,
+        payload=payload,
+        request_id=get_request_id(request),
+        ip_hash=get_client_ip_hash(request, settings),
+    )
+
+
+@router.delete("/groups/{group_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def remove_strategy_group(
+    group_id: str,
+    request: Request,
+    principal: AuthenticatedPrincipal = Depends(get_current_principal),
+    settings: Settings = Depends(get_app_settings),
+    db: Any = Depends(get_db),
+) -> None:
+    await delete_strategy_group(
+        db,
+        user_id=principal.user_id,
+        group_id=group_id,
+        request_id=get_request_id(request),
+        ip_hash=get_client_ip_hash(request, settings),
+    )
 
 
 @router.post("/manual", response_model=TradeRoundTripPublic, status_code=status.HTTP_201_CREATED)

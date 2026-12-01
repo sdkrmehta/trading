@@ -228,6 +228,12 @@ COLLECTION_INDEXES: dict[str, list[IndexModel]] = {
             name="uq_fx_rates_pair_time",
         ),
     ],
+    "strategy_groups": [
+        IndexModel(
+            [("user_id", ASCENDING), ("created_at", DESCENDING)],
+            name="idx_strategy_groups_user",
+        ),
+    ],
     "period_summaries": [
         IndexModel(
             [("user_id", ASCENDING), ("period_type", ASCENDING), ("period_start", DESCENDING)],

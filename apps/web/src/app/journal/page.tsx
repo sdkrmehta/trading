@@ -8,11 +8,14 @@ import { LogTradeModal } from "@/components/LogTradeModal";
 import {
   EXPORT_BACKUP_JSON_URL,
   EXPORT_TRADES_CSV_URL,
+  createStrategyGroup,
+  deleteStrategyGroup,
   getCalendarMonth,
   listAccounts,
   listInstruments,
   listJournalEntries,
   listStrategies,
+  listStrategyGroups,
   listTrades,
   upsertJournalEntry,
 } from "@/lib/api";
@@ -21,6 +24,8 @@ import type {
   Instrument,
   JournalEntry,
   JournalSession,
+  StrategyGroup,
+  StrategyGroupType,
   StrategyPlaybook,
   TradeRoundTrip,
   TradingAccount,
@@ -66,15 +71,25 @@ function JournalContent({ user }: { user: UserProfile }) {
   const [journalSavedMsg, setJournalSavedMsg] = useState<string | null>(null);
   const [selectedCalDay, setSelectedCalDay] = useState<string | null>(null);
 
+  // Multi-leg strategy grouping
+  const [strategyGroups, setStrategyGroups] = useState<StrategyGroup[]>([]);
+  const [selectedTradeIds, setSelectedTradeIds] = useState<string[]>([]);
+  const [groupName, setGroupName] = useState("");
+  const [groupType, setGroupType] = useState<StrategyGroupType>("vertical_spread");
+  const [groupBusy, setGroupBusy] = useState(false);
+  const [groupMsg, setGroupMsg] = useState<string | null>(null);
+
   const loadBase = useCallback(async () => {
-    const [accts, insts, strats] = await Promise.all([
+    const [accts, insts, strats, groups] = await Promise.all([
       listAccounts(),
       listInstruments(),
       listStrategies(),
+      listStrategyGroups().catch(() => []),
     ]);
     setAccounts(accts);
     setInstruments(insts);
     setStrategies(strats);
+    setStrategyGroups(groups);
   }, []);
 
   const loadTradesList = useCallback(async () => {
@@ -128,6 +143,44 @@ function JournalContent({ user }: { user: UserProfile }) {
       setPostMarketDone(false);
     }
   }, [journalDate, journalSession]);
+
+  const toggleSelectTrade = (tradeId: string) => {
+    setSelectedTradeIds((prev) =>
+      prev.includes(tradeId) ? prev.filter((id) => id !== tradeId) : [...prev, tradeId]
+    );
+  };
+
+  const handleCreateGroup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (selectedTradeIds.length < 2 || !groupName.trim()) return;
+    setGroupBusy(true);
+    setGroupMsg(null);
+    try {
+      const created = await createStrategyGroup({
+        name: groupName.trim(),
+        group_type: groupType,
+        trade_ids: selectedTradeIds,
+      });
+      setGroupName("");
+      setSelectedTradeIds([]);
+      setGroupMsg(`Created strategy group "${created.name}" (${created.leg_count} legs).`);
+      await Promise.all([loadBase(), loadTradesList()]);
+    } finally {
+      setGroupBusy(false);
+    }
+  };
+
+  const handleDeleteGroup = async (groupId: string) => {
+    setGroupBusy(true);
+    setGroupMsg(null);
+    try {
+      await deleteStrategyGroup(groupId);
+      setGroupMsg("Removed multi-leg strategy group.");
+      await Promise.all([loadBase(), loadTradesList()]);
+    } finally {
+      setGroupBusy(false);
+    }
+  };
 
   useEffect(() => {
     void loadBase();
@@ -283,10 +336,73 @@ function JournalContent({ user }: { user: UserProfile }) {
             />
           </div>
 
+          <div className="space-y-2 rounded-lg border border-border bg-surface p-3 text-xs">
+            <form
+              onSubmit={(e) => void handleCreateGroup(e)}
+              className="flex flex-wrap items-center gap-2"
+            >
+              <span className="font-mono text-[11px] text-muted">
+                Multi-Leg Grouping ({selectedTradeIds.length} selected):
+              </span>
+              <input
+                type="text"
+                placeholder="Group name (e.g. SPY Bull Call)"
+                value={groupName}
+                onChange={(e) => setGroupName(e.target.value)}
+                className="rounded border border-border bg-canvas px-2 py-1 text-xs text-ink"
+              />
+              <select
+                aria-label="Strategy group type"
+                value={groupType}
+                onChange={(e) => setGroupType(e.target.value as StrategyGroupType)}
+                className="rounded border border-border bg-canvas px-2 py-1 text-xs text-ink"
+              >
+                <option value="vertical_spread">Vertical Spread</option>
+                <option value="iron_condor">Iron Condor</option>
+                <option value="straddle">Straddle</option>
+                <option value="strangle">Strangle</option>
+                <option value="calendar">Calendar</option>
+                <option value="custom">Custom</option>
+              </select>
+              <button
+                type="submit"
+                disabled={groupBusy || selectedTradeIds.length < 2 || !groupName.trim()}
+                className="rounded bg-accent px-3 py-1 text-xs font-medium text-white hover:opacity-90 disabled:opacity-40"
+              >
+                Group Selected Legs
+              </button>
+              {groupMsg && <span className="text-gain">{groupMsg}</span>}
+            </form>
+            {strategyGroups.length > 0 && (
+              <div className="flex flex-wrap gap-2 pt-1">
+                {strategyGroups.map((g) => (
+                  <div
+                    key={g.id}
+                    className="inline-flex items-center gap-2 rounded border border-border bg-canvas px-2.5 py-1 font-mono text-[11px]"
+                  >
+                    <span className="font-semibold text-ink">{g.name}</span>
+                    <span className="text-muted">
+                      ({g.group_type}) &middot; {g.leg_count} legs &middot; Net {g.net_pnl}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={groupBusy}
+                      onClick={() => void handleDeleteGroup(g.id)}
+                      className="text-loss hover:underline disabled:opacity-40"
+                    >
+                      Ungroup
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
           <div className="overflow-x-auto rounded-lg border border-border bg-surface">
             <table className="w-full text-left text-xs">
               <thead className="border-b border-border bg-elevated text-muted">
                 <tr>
+                  <th className="px-2 py-2 font-medium">Leg</th>
                   <th className="px-3 py-2 font-medium">Open Time</th>
                   <th className="px-3 py-2 font-medium">Symbol</th>
                   <th className="px-3 py-2 font-medium">Side</th>
@@ -302,7 +418,7 @@ function JournalContent({ user }: { user: UserProfile }) {
               <tbody className="divide-y divide-border font-mono">
                 {trades.length === 0 ? (
                   <tr>
-                    <td colSpan={10} className="px-4 py-8 text-center font-sans text-muted">
+                    <td colSpan={11} className="px-4 py-8 text-center font-sans text-muted">
                       No matching trades found.
                     </td>
                   </tr>
@@ -316,6 +432,14 @@ function JournalContent({ user }: { user: UserProfile }) {
                       Number(trade.taxes);
                     return (
                       <tr key={trade.id} className="hover:bg-elevated/50">
+                        <td className="px-2 py-2">
+                          <input
+                            type="checkbox"
+                            aria-label={`Select trade ${trade.symbol}`}
+                            checked={selectedTradeIds.includes(trade.id)}
+                            onChange={() => toggleSelectTrade(trade.id)}
+                          />
+                        </td>
                         <td className="px-3 py-2 text-muted">
                           <Link href={`/journal/${trade.id}`} className="hover:underline">
                             {trade.open_time.slice(0, 16).replace("T", " ")}
@@ -325,6 +449,11 @@ function JournalContent({ user }: { user: UserProfile }) {
                           <Link href={`/journal/${trade.id}`} className="hover:underline">
                             {trade.symbol}
                           </Link>
+                          {trade.strategy_group_name && (
+                            <span className="ml-1.5 rounded bg-elevated px-1.5 py-0.5 text-[10px] font-normal text-accent">
+                              {trade.strategy_group_name}
+                            </span>
+                          )}
                         </td>
                         <td className="px-3 py-2 uppercase text-muted">{trade.direction}</td>
                         <td className="px-3 py-2 text-ink">{trade.total_entry_qty}</td>

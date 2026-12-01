@@ -15,6 +15,8 @@ from app.models.trade import (
     ManualTradeCreateRequest,
     PostTradeReview,
     PsychologyReport,
+    StrategyGroupCreateRequest,
+    StrategyGroupPublic,
     TradeCommentCreateRequest,
     TradeCommentPublic,
     TradeListResponse,
@@ -24,6 +26,7 @@ from app.models.trade import (
 )
 from app.services.account_service import DomainError, get_user_account, parse_oid
 from app.services.audit_service import record_audit_event
+from app.services.fx_service import compute_excursion_metrics
 from app.services.instrument_service import get_instrument_for_user
 from app.services.ledger_engine import (
     CALCULATION_VERSION,
@@ -82,6 +85,17 @@ def roundtrip_doc_to_public(doc: dict[str, Any]) -> TradeRoundTripPublic:
         planned_stop=doc.get("planned_stop"),
         planned_target=doc.get("planned_target"),
         initial_planned_risk=doc.get("initial_planned_risk"),
+        mae_price=doc.get("mae_price"),
+        mfe_price=doc.get("mfe_price"),
+        mae_amount=doc.get("mae_amount"),
+        mfe_amount=doc.get("mfe_amount"),
+        mae_r=doc.get("mae_r"),
+        mfe_r=doc.get("mfe_r"),
+        strategy_group_id=(
+            str(doc["strategy_group_id"]) if doc.get("strategy_group_id") is not None else None
+        ),
+        strategy_group_name=doc.get("strategy_group_name"),
+        strategy_group_type=doc.get("strategy_group_type"),
         gross_pnl=doc["gross_pnl"],
         commission=doc["commission"],
         swap_financing=doc["swap_financing"],
@@ -539,11 +553,59 @@ async def update_trade(
             updates[text_field] = val.strip()
             changed_fields.append(text_field)
 
-    for dec_field in ("planned_stop", "planned_target", "initial_planned_risk"):
+    for dec_field in (
+        "planned_stop",
+        "planned_target",
+        "initial_planned_risk",
+        "mae_price",
+        "mfe_price",
+        "mae_amount",
+        "mfe_amount",
+    ):
         val = getattr(payload, dec_field)
         if val is not None:
             updates[dec_field] = to_decimal128(val)
             changed_fields.append(dec_field)
+
+    if any(
+        k in changed_fields
+        for k in ("initial_planned_risk", "mae_price", "mfe_price", "mae_amount", "mfe_amount")
+    ):
+        eff_risk = payload.initial_planned_risk or (
+            to_decimal(existing["initial_planned_risk"])
+            if existing.get("initial_planned_risk") is not None
+            else None
+        )
+        eff_mae_price = payload.mae_price or (
+            to_decimal(existing["mae_price"]) if existing.get("mae_price") is not None else None
+        )
+        eff_mfe_price = payload.mfe_price or (
+            to_decimal(existing["mfe_price"]) if existing.get("mfe_price") is not None else None
+        )
+        eff_mae_amt = payload.mae_amount or (
+            to_decimal(existing["mae_amount"]) if existing.get("mae_amount") is not None else None
+        )
+        eff_mfe_amt = payload.mfe_amount or (
+            to_decimal(existing["mfe_amount"]) if existing.get("mfe_amount") is not None else None
+        )
+        instr = await get_instrument_for_user(
+            db, user_id=user_id, instrument_id=str(existing["instrument_id"])
+        )
+        c_mae, c_mfe, c_mae_r, c_mfe_r = compute_excursion_metrics(
+            direction=str(existing["direction"]),
+            avg_entry_price=to_decimal(existing["avg_entry_price"]),
+            total_exit_qty=to_decimal(existing["total_exit_qty"]),
+            contract_size=to_decimal(instr["contract_size"]),
+            initial_planned_risk=eff_risk,
+            mae_price=eff_mae_price,
+            mfe_price=eff_mfe_price,
+            mae_amount=eff_mae_amt,
+            mfe_amount=eff_mfe_amt,
+        )
+        updates["mae_amount"] = to_decimal128(c_mae) if c_mae is not None else None
+        updates["mfe_amount"] = to_decimal128(c_mfe) if c_mfe is not None else None
+        updates["mae_r"] = to_decimal128(c_mae_r) if c_mae_r is not None else None
+        updates["mfe_r"] = to_decimal128(c_mfe_r) if c_mfe_r is not None else None
 
     if payload.initial_planned_risk is not None:
         r_mult = compute_r_multiple(
@@ -804,3 +866,129 @@ async def list_user_tags(db: Any, *, user_id: ObjectId) -> list[dict[str, str]]:
         .to_list(length=500)
     )
     return [{"tag_type": d["tag_type"], "value": d["value"]} for d in docs]
+
+
+def strategy_group_doc_to_public(doc: dict[str, Any]) -> StrategyGroupPublic:
+    return StrategyGroupPublic(
+        id=str(doc["_id"]),
+        user_id=str(doc["user_id"]),
+        name=doc["name"],
+        group_type=doc["group_type"],
+        trade_ids=[str(tid) for tid in doc.get("trade_ids", [])],
+        combined_net_pnl=doc["combined_net_pnl"],
+        currency=doc["currency"],
+        notes=doc.get("notes", ""),
+        created_at=doc["created_at"],
+    )
+
+
+async def list_strategy_groups(db: Any, *, user_id: ObjectId) -> list[StrategyGroupPublic]:
+    docs = (
+        await db["strategy_groups"]
+        .find({"user_id": user_id})
+        .sort("created_at", -1)
+        .to_list(length=200)
+    )
+    return [strategy_group_doc_to_public(d) for d in docs]
+
+
+async def create_strategy_group(
+    db: Any,
+    *,
+    user_id: ObjectId,
+    payload: StrategyGroupCreateRequest,
+    request_id: str | None,
+    ip_hash: str | None,
+) -> StrategyGroupPublic:
+    unique_ids = list(dict.fromkeys(payload.trade_ids))
+    if len(unique_ids) < 2:
+        raise DomainError("Select at least 2 distinct leg trades to group", status_code=422)
+
+    oids = [parse_oid(tid, "trade_id") for tid in unique_ids]
+    legs = await db["positions_roundtrips"].find(
+        {"_id": {"$in": oids}, "user_id": user_id}
+    ).to_list(length=50)
+    if len(legs) != len(oids):
+        raise DomainError("One or more selected trades were not found", status_code=404)
+
+    currencies = {str(leg["currency"]) for leg in legs}
+    if len(currencies) > 1:
+        raise DomainError(
+            "All legs in a strategy group must share the same currency", status_code=422
+        )
+
+    combined_net = sum((to_decimal(leg["net_pnl"]) for leg in legs), Decimal("0"))
+    now = datetime.now(UTC)
+    group_oid = ObjectId()
+    doc: dict[str, Any] = {
+        "_id": group_oid,
+        "user_id": user_id,
+        "name": payload.name.strip(),
+        "group_type": payload.group_type,
+        "trade_ids": oids,
+        "combined_net_pnl": to_decimal128(combined_net),
+        "currency": next(iter(currencies)),
+        "notes": payload.notes.strip(),
+        "created_at": now,
+    }
+    await db["strategy_groups"].insert_one(doc)
+    for leg in legs:
+        await db["positions_roundtrips"].update_one(
+            {"_id": leg["_id"], "user_id": user_id},
+            {
+                "$set": {
+                    "strategy_group_id": group_oid,
+                    "strategy_group_name": doc["name"],
+                    "strategy_group_type": doc["group_type"],
+                    "updated_at": now,
+                }
+            },
+        )
+    await record_audit_event(
+        db,
+        user_id=user_id,
+        action="strategy_group.created",
+        resource_type="strategy_group",
+        resource_id=str(group_oid),
+        request_id=request_id,
+        ip_hash=ip_hash,
+        metadata={"name": doc["name"], "legs": len(oids)},
+    )
+    return strategy_group_doc_to_public(doc)
+
+
+async def delete_strategy_group(
+    db: Any,
+    *,
+    user_id: ObjectId,
+    group_id: str,
+    request_id: str | None,
+    ip_hash: str | None,
+) -> None:
+    oid = parse_oid(group_id, "group_id")
+    existing = await db["strategy_groups"].find_one({"_id": oid, "user_id": user_id})
+    if existing is None:
+        raise DomainError("Strategy group not found", status_code=404)
+    now = datetime.now(UTC)
+    for tid in existing.get("trade_ids", []):
+        await db["positions_roundtrips"].update_one(
+            {"_id": tid, "user_id": user_id},
+            {
+                "$set": {
+                    "strategy_group_id": None,
+                    "strategy_group_name": None,
+                    "strategy_group_type": None,
+                    "updated_at": now,
+                }
+            },
+        )
+    await db["strategy_groups"].delete_one({"_id": oid, "user_id": user_id})
+    await record_audit_event(
+        db,
+        user_id=user_id,
+        action="strategy_group.deleted",
+        resource_type="strategy_group",
+        resource_id=group_id,
+        request_id=request_id,
+        ip_hash=ip_hash,
+    )

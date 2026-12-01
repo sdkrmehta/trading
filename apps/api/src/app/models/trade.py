@@ -143,6 +143,10 @@ class TradeUpdateRequest(BaseModel):
     checklist_responses: list[ChecklistResponseItem] | None = None
     psychology: PsychologyReport | None = None
     post_trade_review: PostTradeReview | None = None
+    mae_price: DecimalStr | None = None
+    mfe_price: DecimalStr | None = None
+    mae_amount: DecimalStr | None = None
+    mfe_amount: DecimalStr | None = None
 
 
 class ExecutionPublic(BaseModel):
@@ -188,6 +192,15 @@ class TradeRoundTripPublic(BaseModel):
     planned_stop: DecimalStr | None = None
     planned_target: DecimalStr | None = None
     initial_planned_risk: DecimalStr | None = None
+    mae_price: DecimalStr | None = None
+    mfe_price: DecimalStr | None = None
+    mae_amount: DecimalStr | None = None
+    mfe_amount: DecimalStr | None = None
+    mae_r: DecimalStr | None = None
+    mfe_r: DecimalStr | None = None
+    strategy_group_id: str | None = None
+    strategy_group_name: str | None = None
+    strategy_group_type: str | None = None
     gross_pnl: DecimalStr
     commission: DecimalStr
     swap_financing: DecimalStr
@@ -221,3 +234,35 @@ class TradeRoundTripPublic(BaseModel):
 class TradeListResponse(BaseModel):
     items: list[TradeRoundTripPublic]
     total: int
+
+
+StrategyGroupType = Literal[
+    "vertical_spread",
+    "iron_condor",
+    "straddle",
+    "strangle",
+    "calendar",
+    "basket",
+    "custom",
+]
+
+
+class StrategyGroupCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=2, max_length=120)
+    group_type: StrategyGroupType = "vertical_spread"
+    trade_ids: list[str] = Field(min_length=2, max_length=20)
+    notes: str = Field(default="", max_length=1000)
+
+
+class StrategyGroupPublic(BaseModel):
+    id: str
+    user_id: str
+    name: str
+    group_type: StrategyGroupType
+    trade_ids: list[str]
+    combined_net_pnl: DecimalStr
+    currency: str
+    notes: str
+    created_at: datetime

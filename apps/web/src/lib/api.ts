@@ -25,6 +25,9 @@ import type {
   ExnessAccountStatus,
   ExnessConnectionTestResponse,
   ExnessSyncHealth,
+  FxRate,
+  FxSource,
+  FxSyncResponse,
   HealthStatus,
   ImportBatch,
   ImportPreset,
@@ -42,6 +45,8 @@ import type {
   ScreenshotStage,
   StatementExpectedTotals,
   StrategyAnalyticsResponse,
+  StrategyGroup,
+  StrategyGroupType,
   StrategyPlaybook,
   SyncJob,
   TimeAnalyticsResponse,
@@ -408,6 +413,10 @@ export function updateTrade(
     planned_stop?: string | null;
     planned_target?: string | null;
     initial_planned_risk?: string | null;
+    mae_price?: string | null;
+    mfe_price?: string | null;
+    mae_amount?: string | null;
+    mfe_amount?: string | null;
     notes?: string;
     tags?: TradeTagItem[];
     checklist_responses?: ChecklistResponseItem[];
@@ -700,13 +709,15 @@ export interface AnalyticsFilterParams {
   date_from?: string;
   date_to?: string;
   timezone?: string;
+  reporting_currency?: string;
+  group_multi_leg?: boolean;
 }
 
 function buildAnalyticsQuery(filters?: AnalyticsFilterParams): string {
   if (!filters) return "";
   const sp = new URLSearchParams();
   for (const [key, val] of Object.entries(filters)) {
-    if (val) {
+    if (val !== undefined && val !== "") {
       sp.set(key, String(val));
     }
   }
@@ -951,4 +962,69 @@ export function evaluateCoachingLoop(params?: {
   return requestJson<CoachingLoopSummary>(`/rules/evaluate${qs ? `?${qs}` : ""}`, {
     cache: "no-store",
   });
+}
+
+export function listFxRates(params?: {
+  base_currency?: string;
+  quote_currency?: string;
+}): Promise<FxRate[]> {
+  const sp = new URLSearchParams();
+  if (params?.base_currency) sp.set("base_currency", params.base_currency);
+  if (params?.quote_currency) sp.set("quote_currency", params.quote_currency);
+  const qs = sp.toString();
+  return requestJson<FxRate[]>(`/fx-rates${qs ? `?${qs}` : ""}`, {
+    cache: "no-store",
+  });
+}
+
+export function upsertFxRate(payload: {
+  base_currency: string;
+  quote_currency: string;
+  rate: string;
+  rate_time?: string;
+  source?: FxSource;
+}): Promise<FxRate> {
+  return requestJson<FxRate>("/fx-rates", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function syncFxRates(baseCurrency = "USD"): Promise<FxSyncResponse> {
+  const sp = new URLSearchParams({ base_currency: baseCurrency });
+  return requestJson<FxSyncResponse>(`/fx-rates/sync?${sp.toString()}`, {
+    method: "POST",
+  });
+}
+
+export function listStrategyGroups(): Promise<StrategyGroup[]> {
+  return requestJson<StrategyGroup[]>("/trades/groups", {
+    cache: "no-store",
+  });
+}
+
+export function createStrategyGroup(payload: {
+  name: string;
+  group_type: StrategyGroupType;
+  trade_ids: string[];
+  notes?: string;
+}): Promise<StrategyGroup> {
+  return requestJson<StrategyGroup>("/trades/groups", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteStrategyGroup(groupId: string): Promise<void> {
+  return requestJson<void>(`/trades/groups/${groupId}`, {
+    method: "DELETE",
+  });
+}
+
+export function buildReportExportUrl(
+  format: "pdf" | "html",
+  filters?: AnalyticsFilterParams
+): string {
+  const qs = buildAnalyticsQuery(filters);
+  return `/api/v1/exports/report.${format}${qs}`;
 }

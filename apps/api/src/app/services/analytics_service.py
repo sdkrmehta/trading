@@ -20,7 +20,9 @@ from app.services.analytics_engine import (
     build_strategy_analytics,
     build_time_analytics,
     compute_equity_and_kpis,
+    prepare_analytics_dataset,
 )
+from app.services.fx_service import load_fx_resolver
 
 
 async def _load_analytics_context(
@@ -37,6 +39,8 @@ async def _load_analytics_context(
     provenance: str | None = None,
     date_from: datetime | None = None,
     date_to: datetime | None = None,
+    reporting_currency: str | None = None,
+    group_multi_leg: bool = False,
 ) -> dict[str, Any]:
     trade_query: dict[str, Any] = {"user_id": user_id}
     acct_oid: ObjectId | None = None
@@ -117,14 +121,26 @@ async def _load_analytics_context(
             if p.get("planned_entry") is not None:
                 planned_entries[str(p["_id"])] = to_decimal(p["planned_entry"])
 
+    fx_resolver = await load_fx_resolver(db) if reporting_currency else None
+    norm_trades, norm_cash, eff_starting, fx_meta = prepare_analytics_dataset(
+        closed_trades=closed_trades,
+        cash_movements=cash_movements,
+        accounts=accounts,
+        starting_balance=starting_balance,
+        reporting_currency=reporting_currency,
+        fx_resolver=fx_resolver,
+        group_multi_leg=group_multi_leg,
+    )
+
     return {
-        "closed_trades": closed_trades,
+        "closed_trades": norm_trades,
         "open_trades_count": open_count,
-        "starting_balance": starting_balance,
+        "starting_balance": eff_starting,
         "account_names": account_names,
-        "cash_movements": cash_movements,
+        "cash_movements": norm_cash,
         "strategy_names": strategy_names,
         "planned_entries": planned_entries,
+        "fx_meta": fx_meta,
     }
 
 
@@ -143,6 +159,7 @@ async def get_analytics_overview(
         cash_movements=ctx["cash_movements"],
         planned_entries_by_plan_id=ctx["planned_entries"],
         display_timezone=display_timezone,
+        fx_meta=ctx["fx_meta"],
     )
 
 
@@ -161,6 +178,7 @@ async def get_analytics_strategies(
         cash_movements=ctx["cash_movements"],
         planned_entries_by_plan_id=ctx["planned_entries"],
         display_timezone=display_timezone,
+        fx_meta=ctx["fx_meta"],
     )
     return build_strategy_analytics(
         closed_trades=ctx["closed_trades"],
@@ -184,6 +202,7 @@ async def get_analytics_time(
         cash_movements=ctx["cash_movements"],
         planned_entries_by_plan_id=ctx["planned_entries"],
         display_timezone=display_timezone,
+        fx_meta=ctx["fx_meta"],
     )
     return build_time_analytics(
         closed_trades=ctx["closed_trades"],
@@ -207,6 +226,7 @@ async def get_analytics_risk_execution(
         cash_movements=ctx["cash_movements"],
         planned_entries_by_plan_id=ctx["planned_entries"],
         display_timezone=display_timezone,
+        fx_meta=ctx["fx_meta"],
     )
     return build_risk_execution_analytics(
         closed_trades=ctx["closed_trades"],

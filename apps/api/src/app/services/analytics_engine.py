@@ -19,6 +19,7 @@ from app.models.analytics import (
     TimeAnalyticsResponse,
 )
 from app.services.account_service import validate_tz
+from app.services.fx_service import FxRateResolver
 from app.services.ledger_engine import CALCULATION_VERSION
 
 _Q2 = Decimal("0.01")
@@ -170,6 +171,169 @@ def _compute_slice_item(
     )
 
 
+def _consolidate_strategy_groups(trades: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Combine multi-leg closed trades sharing strategy_group_id into single strategy records."""
+    grouped: dict[str, list[Mapping[str, Any]]] = {}
+    singles: list[dict[str, Any]] = []
+    for t in trades:
+        gid = t.get("strategy_group_id")
+        if gid is not None:
+            grouped.setdefault(str(gid), []).append(t)
+        else:
+            singles.append(dict(t))
+
+    for gid, legs in grouped.items():
+        if len(legs) == 1:
+            singles.append(dict(legs[0]))
+            continue
+        legs_sorted = sorted(legs, key=lambda row: (_trade_open_utc(row), str(row["_id"])))
+        first = legs_sorted[0]
+        gross = sum((to_decimal(x["gross_pnl"]) for x in legs_sorted), Decimal("0"))
+        comm = sum((to_decimal(x.get("commission", "0")) for x in legs_sorted), Decimal("0"))
+        swap = sum((to_decimal(x.get("swap_financing", "0")) for x in legs_sorted), Decimal("0"))
+        other = sum((to_decimal(x.get("other_fees", "0")) for x in legs_sorted), Decimal("0"))
+        taxes = sum((to_decimal(x.get("taxes", "0")) for x in legs_sorted), Decimal("0"))
+        net = sum((to_decimal(x["net_pnl"]) for x in legs_sorted), Decimal("0"))
+        risks = [
+            to_decimal(x["initial_planned_risk"])
+            for x in legs_sorted
+            if x.get("initial_planned_risk") is not None
+        ]
+        total_risk = sum(risks, Decimal("0")) if len(risks) == len(legs_sorted) else None
+        r_mult = (
+            (net / total_risk).quantize(_Q4, rounding=ROUND_HALF_UP)
+            if total_risk is not None and total_risk > Decimal("0")
+            else None
+        )
+        open_dt = min(_trade_open_utc(x) for x in legs_sorted)
+        close_dt = max(_trade_close_utc(x) for x in legs_sorted)
+        hold_sec = max(0, int((close_dt - open_dt).total_seconds()))
+        singles.append(
+            {
+                **dict(first),
+                "symbol": str(first.get("strategy_group_name") or f"Group:{gid[:6]}"),
+                "setup": str(first.get("strategy_group_type") or first.get("setup") or ""),
+                "open_time": open_dt,
+                "close_time": close_dt,
+                "hold_duration_seconds": hold_sec,
+                "gross_pnl": gross,
+                "commission": comm,
+                "swap_financing": swap,
+                "other_fees": other,
+                "taxes": taxes,
+                "net_pnl": net,
+                "initial_planned_risk": total_risk,
+                "r_multiple": r_mult,
+                "is_breakeven": net == Decimal("0"),
+                "trade_plan_id": None,
+                "mae_amount": None,
+                "mfe_amount": None,
+                "mae_r": None,
+                "mfe_r": None,
+            }
+        )
+    return singles
+
+
+def prepare_analytics_dataset(
+    *,
+    closed_trades: Sequence[Mapping[str, Any]],
+    cash_movements: Sequence[Mapping[str, Any]],
+    accounts: Sequence[Mapping[str, Any]],
+    starting_balance: Decimal,
+    reporting_currency: str | None = None,
+    fx_resolver: FxRateResolver | None = None,
+    group_multi_leg: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], Decimal, dict[str, Any]]:
+    """Apply optional multi-leg grouping and FX base-currency normalization."""
+    working_trades = (
+        _consolidate_strategy_groups(closed_trades)
+        if group_multi_leg
+        else [dict(t) for t in closed_trades]
+    )
+    working_cash = [dict(c) for c in cash_movements]
+
+    target_ccy = reporting_currency.strip().upper() if reporting_currency else None
+    fx_sources: set[str] = set()
+    missing_pairs: set[str] = set()
+    eff_starting = starting_balance
+
+    if target_ccy and fx_resolver is not None:
+        converted_start = Decimal("0")
+        ref_now = datetime.now(UTC)
+        for acct in accounts:
+            a_ccy = str(acct.get("account_currency") or "USD").upper()
+            a_bal = to_decimal(acct.get("starting_balance", "0"))
+            rate, src, _ts = fx_resolver.resolve_rate(
+                from_currency=a_ccy, to_currency=target_ccy, at_utc=ref_now
+            )
+            if rate is not None:
+                converted_start += (a_bal * rate).quantize(_Q4, rounding=ROUND_HALF_UP)
+                if src and src != "identity":
+                    fx_sources.add(src)
+            else:
+                converted_start += a_bal
+                if a_ccy != target_ccy:
+                    missing_pairs.add(f"{a_ccy}->{target_ccy}")
+        eff_starting = converted_start
+
+        for t in working_trades:
+            t_ccy = str(t.get("currency") or "USD").upper()
+            if t_ccy == target_ccy:
+                continue
+            rate, src, _ts = fx_resolver.resolve_rate(
+                from_currency=t_ccy,
+                to_currency=target_ccy,
+                at_utc=_trade_close_utc(t),
+            )
+            if rate is None:
+                missing_pairs.add(f"{t_ccy}->{target_ccy}")
+                continue
+            if src:
+                fx_sources.add(src)
+            t["currency"] = target_ccy
+            for mf in (
+                "gross_pnl",
+                "commission",
+                "swap_financing",
+                "other_fees",
+                "taxes",
+                "net_pnl",
+                "initial_planned_risk",
+                "mae_amount",
+                "mfe_amount",
+            ):
+                if t.get(mf) is not None:
+                    t[mf] = (to_decimal(t[mf]) * rate).quantize(_Q4, rounding=ROUND_HALF_UP)
+
+        for cm in working_cash:
+            c_ccy = str(cm.get("currency") or "USD").upper()
+            if c_ccy == target_ccy:
+                continue
+            ev_dt = cm["event_time"]
+            if isinstance(ev_dt, datetime) and ev_dt.tzinfo is None:
+                ev_dt = ev_dt.replace(tzinfo=UTC)
+            rate, src, _ts = fx_resolver.resolve_rate(
+                from_currency=c_ccy, to_currency=target_ccy, at_utc=ev_dt
+            )
+            if rate is None:
+                missing_pairs.add(f"{c_ccy}->{target_ccy}")
+                continue
+            if src:
+                fx_sources.add(src)
+            cm["currency"] = target_ccy
+            cm["amount"] = (to_decimal(cm["amount"]) * rate).quantize(_Q4, rounding=ROUND_HALF_UP)
+
+    meta = {
+        "reporting_currency": target_ccy,
+        "fx_conversion_applied": bool(target_ccy and fx_resolver is not None),
+        "fx_sources_used": sorted(fx_sources),
+        "fx_missing_pairs": sorted(missing_pairs),
+        "multi_leg_grouping_applied": group_multi_leg,
+    }
+    return working_trades, working_cash, eff_starting, meta
+
+
 def compute_equity_and_kpis(
     *,
     closed_trades: Sequence[Mapping[str, Any]],
@@ -178,8 +342,9 @@ def compute_equity_and_kpis(
     cash_movements: Sequence[Mapping[str, Any]],
     planned_entries_by_plan_id: Mapping[str, Decimal],
     display_timezone: str,
+    fx_meta: Mapping[str, Any] | None = None,
 ) -> tuple[AnalyticsSummaryKPIs, list[EquityCurvePoint], AnalyticsAssumptions]:
-    """Compute all deterministic summary KPIs, drawdown, Sharpe/Sortino, SQN, and equity curve."""
+    """Compute all deterministic summary KPIs, drawdown, Sharpe/Sortino, SQN, MAE/MFE, and curve."""
     tz_name = validate_tz(display_timezone)
     tz = ZoneInfo(tz_name)
 
@@ -198,6 +363,10 @@ def compute_equity_and_kpis(
     win_pnls: list[Decimal] = []
     loss_pnls: list[Decimal] = []
     r_values: list[Decimal] = []
+    mae_r_values: list[Decimal] = []
+    mfe_r_values: list[Decimal] = []
+    capture_pcts: list[Decimal] = []
+    excursion_count = 0
     hold_seconds_list: list[int] = []
     slippages: list[Decimal] = []
     currencies: set[str] = set()
@@ -247,6 +416,20 @@ def compute_equity_and_kpis(
 
         if t.get("r_multiple") is not None:
             r_values.append(to_decimal(t["r_multiple"]))
+        has_exc = False
+        if t.get("mae_r") is not None:
+            mae_r_values.append(to_decimal(t["mae_r"]))
+            has_exc = True
+        if t.get("mfe_r") is not None:
+            mfe_r_values.append(to_decimal(t["mfe_r"]))
+            has_exc = True
+        if t.get("mfe_amount") is not None:
+            mfe_amt = to_decimal(t["mfe_amount"])
+            has_exc = True
+            if mfe_amt > Decimal("0"):
+                capture_pcts.append((t_net * Decimal("100")) / mfe_amt)
+        if has_exc:
+            excursion_count += 1
         if t.get("hold_duration_seconds") is not None:
             hold_seconds_list.append(int(t["hold_duration_seconds"]))
 
@@ -412,13 +595,47 @@ def compute_equity_and_kpis(
             f"Small R-multiple sample ({len(r_values)} trades < 30): treat SQN cautiously."
         )
 
-    sorted_currencies = sorted(currencies)
-    multi_currency_warn = (
-        f"Selected trades span multiple account currencies ({', '.join(sorted_currencies)}); "
-        "FX-normalized base reporting arrives in Phase 6."
-        if len(sorted_currencies) > 1
+    avg_mae_r = (
+        _q4(sum(mae_r_values, Decimal("0")) / Decimal(len(mae_r_values)))
+        if mae_r_values
         else None
     )
+    avg_mfe_r = (
+        _q4(sum(mfe_r_values, Decimal("0")) / Decimal(len(mfe_r_values)))
+        if mfe_r_values
+        else None
+    )
+    avg_capture = (
+        _q2(sum(capture_pcts, Decimal("0")) / Decimal(len(capture_pcts)))
+        if capture_pcts
+        else None
+    )
+
+    sorted_currencies = sorted(currencies)
+    rep_ccy = fx_meta.get("reporting_currency") if fx_meta else None
+    fx_applied = bool(fx_meta.get("fx_conversion_applied")) if fx_meta else False
+    fx_sources = list(fx_meta.get("fx_sources_used", [])) if fx_meta else []
+    fx_missing = list(fx_meta.get("fx_missing_pairs", [])) if fx_meta else []
+    multi_leg_on = bool(fx_meta.get("multi_leg_grouping_applied")) if fx_meta else False
+
+    if fx_missing:
+        sample_warnings.append(
+            f"Missing FX rates for {', '.join(fx_missing)}; affected trades kept native currency."
+        )
+
+    multi_currency_warn: str | None = None
+    if len(sorted_currencies) > 1:
+        if fx_applied:
+            multi_currency_warn = (
+                f"Incomplete FX normalization across {', '.join(sorted_currencies)}; "
+                f"missing pairs: {', '.join(fx_missing) or 'unknown'}."
+            )
+        else:
+            ccys = ", ".join(sorted_currencies)
+            multi_currency_warn = (
+                f"Selected trades span multiple account currencies ({ccys}); "
+                "select a Reporting Currency to normalize via stored FX rates."
+            )
 
     assumptions = AnalyticsAssumptions(
         calculation_version=CALCULATION_VERSION,
@@ -429,6 +646,11 @@ def compute_equity_and_kpis(
         annualization_days=252,
         risk_free_rate="0",
         slippage_reference="trade_plan.planned_entry",
+        reporting_currency=str(rep_ccy) if rep_ccy else None,
+        fx_conversion_applied=fx_applied,
+        fx_sources_used=fx_sources,
+        fx_missing_pairs=fx_missing,
+        multi_leg_grouping_applied=multi_leg_on,
         multi_currency_warning=multi_currency_warn,
         sample_warnings=sample_warnings,
     )
@@ -468,6 +690,10 @@ def compute_equity_and_kpis(
         sqn=sqn,
         avg_execution_slippage=avg_slippage,
         slippage_sample_count=len(slippages),
+        avg_mae_r=avg_mae_r,
+        avg_mfe_r=avg_mfe_r,
+        avg_capture_efficiency_pct=avg_capture,
+        excursion_sample_count=excursion_count,
         currencies_present=sorted_currencies,
     )
     return kpis, curve, assumptions
@@ -481,6 +707,7 @@ def build_overview_analytics(
     cash_movements: Sequence[Mapping[str, Any]],
     planned_entries_by_plan_id: Mapping[str, Decimal],
     display_timezone: str,
+    fx_meta: Mapping[str, Any] | None = None,
 ) -> AnalyticsOverviewResponse:
     kpis, curve, assumptions = compute_equity_and_kpis(
         closed_trades=closed_trades,
@@ -489,6 +716,7 @@ def build_overview_analytics(
         cash_movements=cash_movements,
         planned_entries_by_plan_id=planned_entries_by_plan_id,
         display_timezone=display_timezone,
+        fx_meta=fx_meta,
     )
     by_setup = _group_trades_into_slices(
         closed_trades,

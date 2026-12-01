@@ -18,6 +18,11 @@ class AnalyticsAssumptions(BaseModel):
     annualization_days: int
     risk_free_rate: str
     slippage_reference: str
+    reporting_currency: str | None = None
+    fx_conversion_applied: bool = False
+    fx_sources_used: list[str] = Field(default_factory=list)
+    fx_missing_pairs: list[str] = Field(default_factory=list)
+    multi_leg_grouping_applied: bool = False
     multi_currency_warning: str | None = None
     sample_warnings: list[str] = Field(default_factory=list)
 
@@ -57,6 +62,10 @@ class AnalyticsSummaryKPIs(BaseModel):
     sqn: DecimalStr | None = None
     avg_execution_slippage: DecimalStr | None = None
     slippage_sample_count: int
+    avg_mae_r: DecimalStr | None = None
+    avg_mfe_r: DecimalStr | None = None
+    avg_capture_efficiency_pct: DecimalStr | None = None
+    excursion_sample_count: int = 0
     currencies_present: list[str] = Field(default_factory=list)
 
 
