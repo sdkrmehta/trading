@@ -263,6 +263,8 @@ def make_test_settings(**overrides: Any) -> Settings:
 
 @asynccontextmanager
 async def create_test_client(
+    *,
+    ai_gateway_override: Any = None,
     **setting_overrides: Any,
 ) -> AsyncIterator[tuple[AsyncClient, Any, Settings]]:
     settings = make_test_settings(**setting_overrides)
@@ -281,6 +283,7 @@ async def create_test_client(
         settings_override=settings,
         mongo_override=mongo_manager,
         storage_override=storage,
+        ai_gateway_override=ai_gateway_override,
     )
 
     async with app.router.lifespan_context(app):

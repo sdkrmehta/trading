@@ -2,7 +2,14 @@ import type {
   AccountingMode,
   AccountStatus,
   AccountType,
+  AiConnectionTestResponse,
+  AiProviderName,
+  AiReview,
+  AiReviewType,
+  AiSettings,
+  AiUsageSummary,
   AnalyticsOverviewResponse,
+  ApplyExtractionResponse,
   AssetClass,
   AuditLogList,
   AuthStatus,
@@ -739,4 +746,138 @@ export function getAnalyticsRiskExecution(
     `/analytics/risk-execution${buildAnalyticsQuery(filters)}`,
     { cache: "no-store" }
   );
+}
+
+// --- Phase 4 AI Trade Review & Vision Coach ---
+export function getAiSettings(): Promise<AiSettings> {
+  return requestJson<AiSettings>("/ai/settings", { cache: "no-store" });
+}
+
+export function updateAiSettings(payload: {
+  default_provider: AiProviderName;
+  default_model: string;
+  daily_cost_cap_usd: string;
+  monthly_cost_cap_usd: string;
+  gemini_api_key?: string | null;
+  groq_api_key?: string | null;
+  openrouter_api_key?: string | null;
+  clear_gemini_key?: boolean;
+  clear_groq_key?: boolean;
+  clear_openrouter_key?: boolean;
+}): Promise<AiSettings> {
+  return requestJson<AiSettings>("/ai/settings", {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function getAiUsage(): Promise<AiUsageSummary> {
+  return requestJson<AiUsageSummary>("/ai/usage", { cache: "no-store" });
+}
+
+export function testAiConnection(params?: {
+  provider?: AiProviderName;
+  model?: string;
+}): Promise<AiConnectionTestResponse> {
+  const sp = new URLSearchParams();
+  if (params?.provider) sp.set("provider", params.provider);
+  if (params?.model) sp.set("model", params.model);
+  const qs = sp.toString();
+  return requestJson<AiConnectionTestResponse>(`/ai/settings/test${qs ? `?${qs}` : ""}`, {
+    method: "POST",
+  });
+}
+
+export function listAiReviews(params?: {
+  trade_id?: string;
+  review_type?: AiReviewType;
+  limit?: number;
+}): Promise<AiReview[]> {
+  const sp = new URLSearchParams();
+  if (params?.trade_id) sp.set("trade_id", params.trade_id);
+  if (params?.review_type) sp.set("review_type", params.review_type);
+  if (params?.limit) sp.set("limit", String(params.limit));
+  const qs = sp.toString();
+  return requestJson<AiReview[]>(`/ai/reviews${qs ? `?${qs}` : ""}`, { cache: "no-store" });
+}
+
+export function extractScreenshot(payload: {
+  media_id: string;
+  trade_id?: string | null;
+  trade_plan_id?: string | null;
+  provider?: AiProviderName;
+  model?: string;
+  force_refresh?: boolean;
+}): Promise<AiReview> {
+  return requestJson<AiReview>("/ai/screenshots/extract", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function applyExtraction(payload: {
+  media_id: string;
+  review_id?: string | null;
+  account_id?: string | null;
+  trade_id?: string | null;
+  trade_plan_id?: string | null;
+  symbol?: string | null;
+  direction?: TradeDirection | null;
+  timeframe?: string | null;
+  planned_entry?: string | null;
+  planned_stop?: string | null;
+  planned_target?: string | null;
+  notes?: string;
+}): Promise<ApplyExtractionResponse> {
+  return requestJson<ApplyExtractionResponse>("/ai/screenshots/apply", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function reviewTradeWithAi(
+  tradeId: string,
+  payload?: {
+    provider?: AiProviderName;
+    model?: string;
+    include_screenshots?: boolean;
+    focus_prompt?: string;
+    force_refresh?: boolean;
+  }
+): Promise<AiReview> {
+  return requestJson<AiReview>(`/ai/trades/${tradeId}/review`, {
+    method: "POST",
+    body: JSON.stringify(payload ?? {}),
+  });
+}
+
+export function summarizePeriodWithAi(payload: {
+  date_from?: string | null;
+  date_to?: string | null;
+  account_id?: string | null;
+  symbol?: string | null;
+  strategy_id?: string | null;
+  period_label?: string;
+  provider?: AiProviderName;
+  model?: string;
+  force_refresh?: boolean;
+}): Promise<AiReview> {
+  return requestJson<AiReview>("/ai/summaries", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function askAiCoach(payload: {
+  question: string;
+  date_from?: string | null;
+  date_to?: string | null;
+  account_id?: string | null;
+  provider?: AiProviderName;
+  model?: string;
+}): Promise<AiReview> {
+  return requestJson<AiReview>("/ai/qa", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
 }

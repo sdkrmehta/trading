@@ -665,3 +665,161 @@ export interface RiskExecutionAnalyticsResponse {
   by_asset_class: SliceBreakdownItem[];
   by_provenance: SliceBreakdownItem[];
 }
+
+// --- Phase 4 AI Trade Review & Vision Extraction ---
+export type AiProviderName = "gemini" | "groq" | "openrouter";
+export type AiReviewType =
+  | "screenshot_extract"
+  | "trade_review"
+  | "session_summary"
+  | "qa_answer";
+
+export interface EvidenceRef {
+  ref_type:
+    | "trade"
+    | "execution"
+    | "screenshot"
+    | "trade_plan"
+    | "journal_entry"
+    | "strategy"
+    | "period_summary"
+    | "aggregate_slice";
+  ref_id: string;
+  label: string;
+}
+
+export interface ExtractedCandidateField {
+  value: string | null;
+  confidence: "high" | "medium" | "low";
+  needs_confirmation: boolean;
+  rationale: string;
+}
+
+export interface ScreenshotExtractionData {
+  schema_version: string;
+  media_id: string;
+  detected_symbol: ExtractedCandidateField;
+  detected_direction: ExtractedCandidateField;
+  detected_timeframe: ExtractedCandidateField;
+  chart_timestamp_text: ExtractedCandidateField;
+  timezone_warning: string | null;
+  candidate_entry_price: ExtractedCandidateField;
+  candidate_stop_loss: ExtractedCandidateField;
+  candidate_take_profit: ExtractedCandidateField;
+  candidate_exit_price: ExtractedCandidateField;
+  visible_annotations: string[];
+  chart_structure_observations: string[];
+  broker_cross_check: string[];
+  uncertainties: string[];
+  pii_redaction_notice: string;
+}
+
+export interface TradeReviewReport {
+  schema_version: string;
+  summary: string;
+  what_went_well: string[];
+  what_went_wrong: string[];
+  checklist_alignment: string[];
+  screenshot_observations: string[];
+  broker_cross_check: string[];
+  psychology_flags: string[];
+  uncertainty: string[];
+  evidence: EvidenceRef[];
+  next_action: string;
+  suggested_tags: string[];
+}
+
+export interface SessionSummaryReport {
+  schema_version: string;
+  period_label: string;
+  summary: string;
+  key_metrics_cited: Record<string, string>;
+  strengths: string[];
+  leaks_and_risks: string[];
+  evidence: EvidenceRef[];
+  sample_warnings: string[];
+  next_focus: string;
+}
+
+export interface JournalQaResponseReport {
+  schema_version: string;
+  question: string;
+  query_filters_used: Record<string, string | null>;
+  answer: string;
+  key_findings: string[];
+  sample_size: number;
+  sample_warnings: string[];
+  uncertainty: string[];
+  evidence: EvidenceRef[];
+}
+
+export interface TokenUsageMetrics {
+  input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  estimated_cost_usd: string;
+}
+
+export interface AiReview {
+  id: string;
+  user_id: string;
+  review_type: AiReviewType;
+  schema_version: string;
+  provider: AiProviderName;
+  model: string;
+  status: "succeeded" | "failed";
+  cached: boolean;
+  trade_ids: string[];
+  media_ids: string[];
+  input_hash: string;
+  redactions_applied: string[];
+  output_json: Record<string, unknown>;
+  token_usage: TokenUsageMetrics;
+  error_message: string | null;
+  created_at: string;
+}
+
+export interface ApplyExtractionResponse {
+  target_type: "draft_plan" | "trade_plan" | "trade_metadata";
+  target_id: string;
+  message: string;
+}
+
+export interface AiUsageSummary {
+  daily_spend_usd: string;
+  daily_cap_usd: string;
+  monthly_spend_usd: string;
+  monthly_cap_usd: string;
+  total_reviews: number;
+  cached_hits: number;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  total_tokens: number;
+}
+
+export interface AiSettings {
+  default_provider: AiProviderName;
+  default_model: string;
+  daily_cost_cap_usd: string;
+  monthly_cost_cap_usd: string;
+  has_gemini_key: boolean;
+  gemini_key_masked: string | null;
+  gemini_key_source: "db" | "env" | "none";
+  has_groq_key: boolean;
+  groq_key_masked: string | null;
+  groq_key_source: "db" | "env" | "none";
+  has_openrouter_key: boolean;
+  openrouter_key_masked: string | null;
+  openrouter_key_source: "db" | "env" | "none";
+  usage: AiUsageSummary;
+  updated_at: string | null;
+}
+
+export interface AiConnectionTestResponse {
+  ok: boolean;
+  provider: AiProviderName;
+  model: string;
+  latency_ms: number;
+  message: string;
+  token_usage: TokenUsageMetrics;
+}

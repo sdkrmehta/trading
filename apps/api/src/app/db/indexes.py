@@ -183,9 +183,16 @@ COLLECTION_INDEXES: dict[str, list[IndexModel]] = {
             name="idx_ai_reviews_trades",
         ),
         IndexModel(
+            [("user_id", ASCENDING), ("review_type", ASCENDING), ("created_at", DESCENDING)],
+            name="idx_ai_reviews_user_type",
+        ),
+        IndexModel(
             [("user_id", ASCENDING), ("input_hash", ASCENDING)],
             name="idx_ai_reviews_cache",
         ),
+    ],
+    "user_ai_settings": [
+        IndexModel([("user_id", ASCENDING)], unique=True, name="uq_user_ai_settings_user"),
     ],
     "goals_rules": [
         IndexModel(

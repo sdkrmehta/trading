@@ -64,6 +64,19 @@ class Settings(BaseSettings):
     exness_private_key: SecretStr | None = None
     exness_access_point_url: str = "https://api.exness-api.com"
 
+    # AI Provider Gateway settings (Phase 4)
+    ai_default_provider: Literal["gemini", "groq", "openrouter"] = "gemini"
+    ai_default_model: str = "gemini-3.8-flash"
+    gemini_api_key: SecretStr | None = None
+    gemini_api_base_url: str = "https://generativelanguage.googleapis.com"
+    groq_api_key: SecretStr | None = None
+    groq_api_base_url: str = "https://api.groq.com/openai/v1"
+    openrouter_api_key: SecretStr | None = None
+    openrouter_api_base_url: str = "https://openrouter.ai/api/v1"
+    ai_daily_cost_cap_usd: str = "2.00"
+    ai_monthly_cost_cap_usd: str = "25.00"
+    ai_request_timeout_seconds: float = Field(default=45.0, ge=5.0, le=180.0)
+
     @property
     def cors_origins(self) -> list[str]:
         return [

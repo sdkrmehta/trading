@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse
 
 from app.api.routes import (
     accounts,
+    ai,
     analytics,
     audit,
     auth,
@@ -33,6 +34,7 @@ from app.db.indexes import ensure_indexes
 from app.db.mongo import MongoManager
 from app.db.seed import bootstrap_owner_from_env
 from app.services.account_service import DomainError
+from app.services.ai_gateway import AIProviderProtocol, ToolFreeHttpAiGateway
 from app.services.instrument_service import ensure_default_instruments
 from app.services.media_storage import ObjectStorageProtocol, build_object_storage
 
@@ -43,6 +45,7 @@ def create_app(
     settings_override: Settings | None = None,
     mongo_override: MongoManager | None = None,
     storage_override: ObjectStorageProtocol | None = None,
+    ai_gateway_override: AIProviderProtocol | None = None,
 ) -> FastAPI:
     """Build and configure the FastAPI application."""
     settings = settings_override or get_settings()
@@ -50,6 +53,7 @@ def create_app(
 
     mongo_manager = mongo_override or MongoManager(settings)
     object_storage = storage_override or build_object_storage(settings)
+    ai_gateway: AIProviderProtocol = ai_gateway_override or ToolFreeHttpAiGateway()
     rate_limiter = SlidingWindowRateLimiter(
         max_attempts=settings.auth_rate_limit_max_attempts,
         window_seconds=settings.auth_rate_limit_window_seconds,
@@ -91,6 +95,7 @@ def create_app(
     app.state.settings = settings
     app.state.mongo = mongo_manager
     app.state.object_storage = object_storage
+    app.state.ai_gateway = ai_gateway
     app.state.rate_limiter = rate_limiter
     app.state.indexes_ready = False
 
@@ -154,6 +159,7 @@ def create_app(
     app.include_router(imports.router, prefix="/api/v1")
     app.include_router(exness.router, prefix="/api/v1")
     app.include_router(analytics.router, prefix="/api/v1")
+    app.include_router(ai.router, prefix="/api/v1")
     return app
 
 

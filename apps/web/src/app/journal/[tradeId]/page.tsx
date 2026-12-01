@@ -3,8 +3,9 @@
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import React, { useCallback, useEffect, useState } from "react";
-import { ArrowLeft, Plus, Trash2, Upload, X } from "lucide-react";
+import { ArrowLeft, Plus, Sparkles, Trash2, Upload, X } from "lucide-react";
 import { AppShell } from "@/components/AppShell";
+import { TradeAiPanel } from "@/components/TradeAiPanel";
 import {
   ApiError,
   addTradeComment,
@@ -12,11 +13,13 @@ import {
   deleteManualTrade,
   deleteMedia,
   getTradeDetail,
+  listAiReviews,
   listMedia,
   uploadScreenshot,
   updateTrade,
 } from "@/lib/api";
 import type {
+  AiReview,
   MediaAsset,
   PostTradeReview,
   PsychologyReport,
@@ -30,6 +33,8 @@ function TradeDetailContent({ tradeId }: { tradeId: string }) {
   const [trade, setTrade] = useState<TradeRoundTrip | null>(null);
   const [executions, setExecutions] = useState<TradeExecution[]>([]);
   const [mediaList, setMediaList] = useState<MediaAsset[]>([]);
+  const [aiReviews, setAiReviews] = useState<AiReview[]>([]);
+  const [selectedAiMediaId, setSelectedAiMediaId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
@@ -82,13 +87,15 @@ function TradeDetailContent({ tradeId }: { tradeId: string }) {
 
   const loadAll = useCallback(async () => {
     try {
-      const [detail, imgs] = await Promise.all([
+      const [detail, imgs, revs] = await Promise.all([
         getTradeDetail(tradeId),
         listMedia({ trade_id: tradeId }),
+        listAiReviews({ trade_id: tradeId }).catch(() => []),
       ]);
       setTrade(detail.trade);
       setExecutions(detail.executions);
       setMediaList(imgs);
+      setAiReviews(revs);
       setNotes(detail.trade.notes);
       setInitialRisk(detail.trade.initial_planned_risk ?? "");
       setPlannedStop(detail.trade.planned_stop ?? "");
@@ -397,7 +404,7 @@ function TradeDetailContent({ tradeId }: { tradeId: string }) {
             <div>
               <h2 className="text-sm font-semibold">Chart Screenshots ({mediaList.length})</h2>
               <p className="text-[11px] text-muted">
-                Images are EXIF-stripped (PNG/JPEG/WebP). AI Screenshot Analysis unlocks in Phase 4 (P1).
+                Images are EXIF-stripped (PNG/JPEG/WebP). Crop out visible account IDs/balances before running AI vision.
               </p>
             </div>
           </div>
@@ -461,14 +468,27 @@ function TradeDetailContent({ tradeId }: { tradeId: string }) {
                   <div className="mt-1.5 flex items-center justify-between font-mono text-[10px] text-muted">
                     <span className="uppercase text-accent">{img.stage}</span>
                     <span>{img.timeframe || `${img.width}x${img.height}`}</span>
-                    <button
-                      type="button"
-                      onClick={() => void deleteMedia(img.id).then(() => loadAll())}
-                      aria-label="Delete screenshot"
-                      className="text-muted hover:text-loss"
-                    >
-                      <Trash2 className="h-3 w-3" />
-                    </button>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setSelectedAiMediaId(img.id)}
+                        title="Select for AI Vision Extraction"
+                        className={`inline-flex items-center gap-0.5 ${
+                          selectedAiMediaId === img.id ? "text-accent" : "text-muted hover:text-ink"
+                        }`}
+                      >
+                        <Sparkles className="h-3 w-3" />
+                        AI
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void deleteMedia(img.id).then(() => loadAll())}
+                        aria-label="Delete screenshot"
+                        className="text-muted hover:text-loss"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    </div>
                   </div>
                 </div>
               ))}
@@ -476,6 +496,16 @@ function TradeDetailContent({ tradeId }: { tradeId: string }) {
           )}
         </section>
       </div>
+
+      {/* Phase 4 AI Trade Review & Vision Extraction */}
+      <TradeAiPanel
+        tradeId={tradeId}
+        mediaList={mediaList}
+        reviews={aiReviews}
+        selectedMediaId={selectedAiMediaId}
+        onSelectMediaId={setSelectedAiMediaId}
+        onRefresh={loadAll}
+      />
 
       {/* Post-Trade Review & Psychology */}
       <div className="grid gap-6 lg:grid-cols-3">
