@@ -305,6 +305,7 @@ async def create_test_client(
     ai_gateway_override: Any = None,
     fx_transport_override: Any = None,
     exness_transport_factory: Any = None,
+    storage_override: Any = None,
     base_url: str = "http://testserver",
     **setting_overrides: Any,
 ) -> AsyncIterator[tuple[AsyncClient, Any, Settings]]:
@@ -319,7 +320,7 @@ async def create_test_client(
     else:
         mongo_manager = InMemoryMongoManager(settings)
 
-    storage = InMemoryObjectStorage()
+    storage = storage_override if storage_override is not None else InMemoryObjectStorage()
     app = create_app(
         settings_override=settings,
         mongo_override=mongo_manager,

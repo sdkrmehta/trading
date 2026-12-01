@@ -52,12 +52,10 @@ class Settings(BaseSettings):
     mongodb_uri: SecretStr = Field(default=SecretStr("mongodb://localhost:27017"))
     mongodb_db_name: str = "trading_journal_dev"
 
-    # Object storage metadata (used starting Phase 1 for screenshots)
-    s3_endpoint_url: str = "http://localhost:9000"
-    s3_region: str = "auto"
-    s3_bucket: str = "trading-journal-media-dev"
-    s3_access_key_id: str | None = None
-    s3_secret_access_key: SecretStr | None = None
+    # Cloudinary media & backup storage (server-side only; never expose secrets to frontend)
+    cloudinary_cloud_name: str | None = None
+    cloudinary_api_key: SecretStr | None = None
+    cloudinary_api_secret: SecretStr | None = None
 
     # Optional env-backed read-only Exness API credentials (Phase 2)
     exness_api_key: SecretStr | None = None

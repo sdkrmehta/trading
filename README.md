@@ -21,7 +21,7 @@ cp .env.example .env
 ```
 In `apps/web`, create `apps/web/.env.local` if needed (defaults to `API_BASE_URL=http://localhost:8000`).
 
-### 2. Start Local MongoDB & MinIO
+### 2. Start Local MongoDB
 ```bash
 docker compose up -d
 ```
@@ -30,6 +30,7 @@ docker compose up -d
 ```bash
 cd apps/api
 uv sync --dev
+# (or: pip install -r requirements.txt)
 uv run uvicorn app.main:app --reload --port 8000
 ```
 
@@ -43,9 +44,9 @@ Open `http://localhost:3000`. On an empty database, `/setup` creates the owner a
 
 ---
 
-## Production Deployment Guide (Render + MongoDB Atlas + Cloudflare R2)
+## Production Deployment Guide (Render + MongoDB Atlas + Cloudinary)
 
-> **Important Security Rule**: Never deploy with development defaults. Staging and production **must** set `APP_ENV=production` (or `staging`) and use separate databases, storage buckets, and generated secrets. Do **not** set `NEXT_PUBLIC_` prefixes on backend URLs or API keys.
+> **Important Security Rule**: Never deploy with development defaults. Staging and production **must** set `APP_ENV=production` (or `staging`) and use separate databases, Cloudinary product environments, and generated secrets. Do **not** set `NEXT_PUBLIC_` prefixes on backend URLs or API keys, and **never** expose `CLOUDINARY_API_SECRET` to the frontend.
 
 ### Step 1: Set Up MongoDB Atlas (Database)
 1. Create a **MongoDB Atlas** cluster (M0 free tier works for personal use; M10+ adds automated snapshots).
@@ -58,14 +59,14 @@ Open `http://localhost:3000`. On an empty database, `/setup` creates the owner a
    ```
 5. Set `MONGODB_DB_NAME=trading_journal_prod`. FastAPI automatically creates all required indexes on startup (`ensure_indexes`).
 
-### Step 2: Set Up Durable Object Storage (Cloudflare R2 or AWS S3)
-Render container disks are ephemeral across deploys—chart screenshots and encrypted backups **must** use external S3-compatible storage:
-1. Create a **private** bucket (e.g., `trading-journal-media-prod`) in **Cloudflare R2** (zero egress fees) or **AWS S3**. (Do not enable public bucket access.)
-2. Generate an **R2 API Token** (Object Read & Write permission scoped to that bucket) and note:
-   - `S3_ENDPOINT_URL`: `https://<CLOUDFLARE_ACCOUNT_ID>.r2.cloudflarestorage.com` (for AWS S3, leave empty or set regional endpoint)
-   - `S3_REGION`: `auto` (for R2) or your AWS region (e.g., `us-east-1`)
-   - `S3_BUCKET`: `trading-journal-media-prod`
-   - `S3_ACCESS_KEY_ID` & `S3_SECRET_ACCESS_KEY`
+### Step 2: Set Up Durable Media Storage (Cloudinary)
+Render container disks are ephemeral across deploys—chart screenshots and scheduled encrypted backups are stored privately in **Cloudinary** using server-side authenticated uploads (`type="authenticated"`):
+1. Create a **Cloudinary** account (separate product environments for staging vs production recommended).
+2. From the **Cloudinary Dashboard -> API Keys**, copy:
+   - `CLOUDINARY_CLOUD_NAME`
+   - `CLOUDINARY_API_KEY`
+   - `CLOUDINARY_API_SECRET` (keep server-side only; never expose to the browser)
+3. Ensure **Strict Transformations / Authenticated delivery** remain enforced (FastAPI uploads with `type="authenticated"` and streams media through `/api/v1/media/{media_id}/file` after verifying user session and ownership).
 
 ### Step 3: Generate Required Cryptographic Secrets & API Keys
 Run locally in Python (with `apps/api/.venv` active or `uv run python`) to generate strong production secrets:
@@ -97,7 +98,7 @@ This repository includes a ready-to-use Render Blueprint in [render.yaml](./rend
 2. Render creates:
    - **`trading-journal-api`** (Python Web Service, `rootDir: apps/api`, build: `pip install uv && uv sync --frozen --no-dev`, start: `uv run uvicorn app.main:app --host 0.0.0.0 --port $PORT`, health check: `/api/v1/health`)
    - **`trading-journal-web`** (Node Web Service, `rootDir: apps/web`, build: `npm ci && npm run build`, start: `npm run start -- -p $PORT`)
-   - **`trading-journal-cron`** *(optional paid Render Cron Job)* running `uv run python -m app.worker --once` daily (`0 2 * * *`) for FX sync, Exness incremental sync, and encrypted S3/R2 backups. *(If deploying without Render Cron, remove that block from `render.yaml` and trigger syncs/backups directly from the UI.)*
+   - **`trading-journal-cron`** *(optional paid Render Cron Job)* running `uv run python -m app.worker --once` daily (`0 2 * * *`) for FX sync, Exness incremental sync, and encrypted Cloudinary backups. *(If deploying without Render Cron, remove that block from `render.yaml` and trigger syncs/backups directly from the UI.)*
 3. Configure **Environment Variables** in Render Dashboard:
 
    **For `trading-journal-api` (and `trading-journal-cron`):**
@@ -111,11 +112,9 @@ This repository includes a ready-to-use Render Blueprint in [render.yaml](./rend
    | `SESSION_SECRET` | Yes | 48+ char random secret (auto-generated in `render.yaml` on API; copy exact value to Cron) |
    | `CREDENTIALS_ENCRYPTION_KEY` | Yes | Generated Fernet key (must match between API & Cron!) |
    | `ALLOWED_ORIGINS` | Yes | Frontend URL, e.g. `https://trading-journal-web.onrender.com` (or your custom domain `https://journal.yourdomain.com`, NO wildcard `*`) |
-   | `S3_ENDPOINT_URL` | Yes | Cloudflare R2 S3 endpoint URL |
-   | `S3_REGION` | Yes | `auto` (R2) or AWS region |
-   | `S3_BUCKET` | Yes | Private R2/S3 bucket name |
-   | `S3_ACCESS_KEY_ID` | Yes | R2/S3 access key ID |
-   | `S3_SECRET_ACCESS_KEY` | Yes | R2/S3 secret access key |
+   | `CLOUDINARY_CLOUD_NAME` | Yes | Cloudinary Cloud Name |
+   | `CLOUDINARY_API_KEY` | Yes | Cloudinary API Key |
+   | `CLOUDINARY_API_SECRET` | Yes | Cloudinary API Secret (server-side only; never expose to frontend) |
    | `BOOTSTRAP_OWNER_EMAIL` | Recommended | Owner email to auto-seed on first startup if `users` is empty |
    | `BOOTSTRAP_OWNER_PASSWORD` | Recommended | Strong password for initial owner login |
    | `BOOTSTRAP_OWNER_TIMEZONE` | Optional | e.g. `Asia/Kolkata` or `UTC` |
@@ -140,7 +139,7 @@ This repository includes a ready-to-use Render Blueprint in [render.yaml](./rend
 2. Visit `https://<your-web-domain>` -> sign in with `BOOTSTRAP_OWNER_EMAIL` / `BOOTSTRAP_OWNER_PASSWORD` (or complete `/setup` if bootstrap vars were omitted).
 3. In **Settings**:
    - Confirm Backend Readiness Checks are all green.
-   - Upload/download a test chart screenshot in **Journal** to confirm R2/S3 storage survives redeploys.
+   - Upload/download/delete a test chart screenshot in **Journal** to confirm Cloudinary storage survives redeploys.
    - Click **Download Encrypted Backup (.enc)** and run **Verify .enc Archive Restore** to verify backup encryption and checksums.
 
 ---

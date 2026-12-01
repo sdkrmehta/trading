@@ -5,12 +5,11 @@ build-backend = "hatchling.build"
 [project]
 name = "trading-journal-api"
 version = "0.1.0"
-description = "Personal multi-asset trading journal FastAPI backend (Phase 0 foundation)"
-readme = "README.md"
+description = "Personal multi-asset trading journal FastAPI backend (Phase 0-7)"
 requires-python = ">=3.11"
 dependencies = [
     "argon2-cffi>=23.1.0",
-    "boto3>=1.35.0",
+    "cloudinary>=1.47.0",
     "cryptography>=43.0.0",
     "email-validator>=2.2.0",
     "fastapi>=0.115.0",
@@ -63,5 +62,5 @@ mypy_path = "src"
 plugins = ["pydantic.mypy"]
 
 [[tool.mypy.overrides]]
-module = ["argon2.*", "boto3.*", "botocore.*", "openpyxl.*", "pymongo.*", "bson.*"]
+module = ["argon2.*", "cloudinary.*", "openpyxl.*", "pymongo.*", "bson.*"]
 ignore_missing_imports = true

@@ -1,6 +1,6 @@
 # Render Blueprint for Trading Journal (Phase 7 Production Release)
 # Deploy separate Render environments (staging / production) using distinct
-# MongoDB Atlas databases, Cloudflare R2 / AWS S3 buckets, and secret environment variables.
+# MongoDB Atlas databases, Cloudinary product environments, and secret env vars.
 
 services:
   - type: web
@@ -28,15 +28,11 @@ services:
         sync: false
       - key: ALLOWED_ORIGINS
         sync: false
-      - key: S3_ENDPOINT_URL
+      - key: CLOUDINARY_CLOUD_NAME
         sync: false
-      - key: S3_REGION
-        value: auto
-      - key: S3_BUCKET
+      - key: CLOUDINARY_API_KEY
         sync: false
-      - key: S3_ACCESS_KEY_ID
-        sync: false
-      - key: S3_SECRET_ACCESS_KEY
+      - key: CLOUDINARY_API_SECRET
         sync: false
       - key: EXNESS_API_KEY
         sync: false
@@ -83,7 +79,7 @@ services:
       - key: API_BASE_URL
         sync: false
 
-  # Scheduled maintenance job (FX sync + incremental Exness sync + encrypted backup to R2/S3)
+  # Scheduled maintenance job (FX sync + incremental Exness sync + encrypted backup to Cloudinary)
   # Remove this block if deploying without Render Cron Jobs and trigger sync/backup from the UI.
   - type: cron
     name: trading-journal-cron
@@ -107,15 +103,11 @@ services:
         sync: false
       - key: ALLOWED_ORIGINS
         sync: false
-      - key: S3_ENDPOINT_URL
+      - key: CLOUDINARY_CLOUD_NAME
         sync: false
-      - key: S3_REGION
-        value: auto
-      - key: S3_BUCKET
+      - key: CLOUDINARY_API_KEY
         sync: false
-      - key: S3_ACCESS_KEY_ID
-        sync: false
-      - key: S3_SECRET_ACCESS_KEY
+      - key: CLOUDINARY_API_SECRET
         sync: false
       - key: EXNESS_API_KEY
         sync: false

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import io
 from datetime import UTC, datetime
@@ -11,7 +12,7 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 from app.models.media import MediaAssetPublic, ScreenshotStage
 from app.services.account_service import DomainError, parse_oid
 from app.services.audit_service import record_audit_event
-from app.services.media_storage import ObjectStorageProtocol
+from app.services.media_storage import ObjectStorageProtocol, resolve_cloudinary_asset
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
 MAX_DIMENSION_PX = 8192
@@ -166,9 +167,16 @@ async def upload_screenshot(
     ext = "png" if mime_type == "image/png" else ("webp" if mime_type == "image/webp" else "jpg")
     object_key = f"users/{user_id}/screenshots/{asset_oid}.{ext}"
     thumb_key = f"users/{user_id}/thumbnails/{asset_oid}.webp"
+    cloud_pub_id, _, _ = resolve_cloudinary_asset(object_key, mime_type)
+    cloud_thumb_id, _, _ = resolve_cloudinary_asset(thumb_key, "image/webp")
 
     await storage.put_bytes(object_key, stripped_bytes, mime_type)
-    await storage.put_bytes(thumb_key, thumb_bytes, "image/webp")
+    try:
+        await storage.put_bytes(thumb_key, thumb_bytes, "image/webp")
+    except Exception:
+        with contextlib.suppress(Exception):
+            await storage.delete_object(object_key)
+        raise
 
     now = datetime.now(UTC)
     doc = {
@@ -181,8 +189,11 @@ async def upload_screenshot(
         "stage": stage,
         "timeframe": timeframe.strip()[:24],
         "caption": caption.strip()[:500],
+        "storage_provider": "cloudinary",
         "object_key": object_key,
         "thumbnail_object_key": thumb_key,
+        "cloudinary_public_id": cloud_pub_id,
+        "cloudinary_thumbnail_public_id": cloud_thumb_id,
         "mime_type": mime_type,
         "width": width,
         "height": height,
@@ -248,7 +259,10 @@ async def get_media_bytes(
         raise DomainError("Screenshot not found", status_code=404)
     key = doc["thumbnail_object_key"] if variant == "thumbnail" else doc["object_key"]
     mime = "image/webp" if variant == "thumbnail" else doc["mime_type"]
-    data = await storage.get_bytes(key)
+    try:
+        data = await storage.get_bytes(key)
+    except FileNotFoundError as exc:
+        raise DomainError("Screenshot asset not found in storage", status_code=404) from exc
     return data, mime
 
 

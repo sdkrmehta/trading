@@ -128,7 +128,7 @@ async def run_scheduled_maintenance(
     fx_transport: httpx.AsyncBaseTransport | None = None,
     exness_transport_factory: Callable[[], httpx.AsyncBaseTransport] | None = None,
 ) -> dict[str, Any]:
-    """Run one lease-locked cycle: FX sync, incremental Exness sync, and encrypted backup."""
+    """Run one lease-locked cycle: FX sync, Exness sync, and encrypted Cloudinary backup."""
     now = datetime.now(UTC)
     await enqueue_background_job(
         db,
