@@ -77,6 +77,7 @@ class Settings(BaseSettings):
     bootstrap_owner_password: SecretStr | None = None
     bootstrap_owner_timezone: str = "UTC"
     bootstrap_owner_base_currency: str = "USD"
+    bootstrap_owner_reset: bool = False
 
     # MongoDB
     mongodb_uri: SecretStr = Field(default=SecretStr("mongodb://localhost:27017"))
@@ -149,7 +150,18 @@ class Settings(BaseSettings):
             cleaned = cleaned[1:-1].strip()
         return cleaned or None
 
+    @field_validator("bootstrap_owner_reset", mode="before")
+    @classmethod
+    def _empty_bool_to_false(cls, value: object) -> object:
+        if isinstance(value, str):
+            cleaned = value.strip().strip("\"'").strip()
+            if not cleaned:
+                return False
+            return cleaned
+        return value
+
     @field_validator(
+        "credentials_encryption_key",
         "mongodb_db_name",
         "bootstrap_owner_timezone",
         "bootstrap_owner_base_currency",

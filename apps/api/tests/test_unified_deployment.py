@@ -12,7 +12,9 @@ from pydantic import ValidationError
 from app.core.config import Settings
 from app.core.cron import CronSchedule
 from app.core.preflight import validate_runtime_environment
+from app.core.security import verify_password
 from app.db.indexes import ensure_indexes
+from app.db.seed import bootstrap_owner_from_env
 from app.services.media_storage import InMemoryObjectStorage
 from app.worker import (
     enqueue_scheduled_slot_if_missing,
@@ -318,5 +320,61 @@ async def test_signed_bff_proxy_origin_allows_custom_domain_and_blocks_spoofed_c
         )
         assert bad_sig_res.status_code == 403
         assert bad_sig_res.json()["detail"] == "Origin not permitted"
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_owner_reset_and_quoted_fernet_key() -> None:
+    prod_key = Fernet.generate_key().decode("utf-8")
+    settings_quoted = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        app_env="production",
+        session_secret="strong-production-random-session-secret-64-chars-xyz",
+        credentials_encryption_key=f'"{prod_key}"',
+        render_external_url="https://trading-journal.onrender.com",
+        bootstrap_owner_reset='""',  # type: ignore[arg-type]
+    )
+    assert settings_quoted.credentials_encryption_key.get_secret_value() == prod_key
+    assert settings_quoted.bootstrap_owner_reset is False
+
+    async with create_test_client(
+        bootstrap_owner_email="old-owner@example.com",
+        bootstrap_owner_password="OldStrongPassword123!",
+        bootstrap_owner_reset=False,
+    ) as (client, mongo, _settings):
+        # Owner created on initial boot; non-reset bootstrap leaves existing credentials intact
+        no_reset_settings = make_test_settings(
+            bootstrap_owner_email="new-owner@example.com",
+            bootstrap_owner_password="NewStrongPassword123!",
+            bootstrap_owner_reset=False,
+        )
+        changed = await bootstrap_owner_from_env(mongo.db, no_reset_settings)
+        assert changed is False
+        existing = await mongo.db["users"].find_one({"role": "owner"})
+        assert existing is not None
+        assert existing["email"] == "old-owner@example.com"
+        assert verify_password(existing["password_hash"], "OldStrongPassword123!")
+
+        # Explicit BOOTSTRAP_OWNER_RESET=true updates owner email/password cleanly
+        reset_settings = make_test_settings(
+            bootstrap_owner_email="new-owner@example.com",
+            bootstrap_owner_password="NewStrongPassword123!",
+            bootstrap_owner_reset=True,
+        )
+        reset_done = await bootstrap_owner_from_env(mongo.db, reset_settings)
+        assert reset_done is True
+
+        login_old = await client.post(
+            "/api/v1/auth/login",
+            json={"email": "old-owner@example.com", "password": "OldStrongPassword123!"},
+        )
+        assert login_old.status_code == 401
+
+        login_new = await client.post(
+            "/api/v1/auth/login",
+            json={"email": "new-owner@example.com", "password": "NewStrongPassword123!"},
+        )
+        assert login_new.status_code == 200
+        assert login_new.json()["email"] == "new-owner@example.com"
+
 
 

@@ -71,6 +71,8 @@ RUN sed -i 's/\r$//' /app/docker/entrypoint.sh /app/docker/supervisord.conf \
     && chmod +x /app/docker/entrypoint.sh \
     && chown -R appuser:appuser /app
 
+USER appuser
+
 EXPOSE 3000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=25s --retries=3 \
