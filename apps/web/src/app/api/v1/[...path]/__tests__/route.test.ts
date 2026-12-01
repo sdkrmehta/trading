@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import { NextRequest } from "next/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { GET, HEAD, POST } from "../route";
@@ -84,5 +85,51 @@ describe("API internal proxy (/api/v1/[...path])", () => {
     const failRes = await GET(failReq, { params: Promise.resolve({ path: ["health"] }) });
     expect(failRes.status).toBe(502);
     expect(await failRes.json()).toEqual({ detail: "API service is unreachable" });
+  });
+
+  it("signs matching same-origin mutations with SESSION_SECRET and strips spoofed proxy headers", async () => {
+    process.env.SESSION_SECRET = "test-session-secret-at-least-32-chars-long";
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(
+        async () => new Response(JSON.stringify({ ok: true }), { status: 200 })
+      );
+
+    const sameOriginReq = new NextRequest("http://127.0.0.1:10000/api/v1/auth/login", {
+      method: "POST",
+      headers: {
+        host: "trading-journal-custom.onrender.com",
+        "x-forwarded-proto": "https",
+        origin: "https://trading-journal-custom.onrender.com",
+      },
+      body: JSON.stringify({ email: "a@b.com", password: "StrongPassword123!" }),
+    });
+
+    await POST(sameOriginReq, { params: Promise.resolve({ path: ["auth", "login"] }) });
+    const sameOriginHeaders = fetchSpy.mock.calls[0][1]?.headers as Headers;
+    const expectedSig = createHmac("sha256", process.env.SESSION_SECRET)
+      .update("tj-proxy-origin:https://trading-journal-custom.onrender.com")
+      .digest("hex");
+    expect(sameOriginHeaders.get("x-tj-proxy-origin")).toBe(
+      "https://trading-journal-custom.onrender.com"
+    );
+    expect(sameOriginHeaders.get("x-tj-proxy-sig")).toBe(expectedSig);
+
+    const crossOriginReq = new NextRequest("http://127.0.0.1:10000/api/v1/auth/login", {
+      method: "POST",
+      headers: {
+        host: "trading-journal-custom.onrender.com",
+        "x-forwarded-proto": "https",
+        origin: "https://evil.attacker.example",
+        "x-tj-proxy-origin": "https://evil.attacker.example",
+        "x-tj-proxy-sig": "spoofed",
+      },
+      body: JSON.stringify({ email: "a@b.com", password: "StrongPassword123!" }),
+    });
+
+    await POST(crossOriginReq, { params: Promise.resolve({ path: ["auth", "login"] }) });
+    const crossOriginHeaders = fetchSpy.mock.calls[1][1]?.headers as Headers;
+    expect(crossOriginHeaders.get("x-tj-proxy-origin")).toBeNull();
+    expect(crossOriginHeaders.get("x-tj-proxy-sig")).toBeNull();
   });
 });

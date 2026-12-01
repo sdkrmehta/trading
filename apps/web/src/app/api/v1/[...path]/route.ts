@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 
 export const dynamic = "force-dynamic";
@@ -9,6 +10,48 @@ function getApiBaseUrl(): string {
   }
   const internalPort = (process.env.INTERNAL_API_PORT || "8000").trim();
   return `http://127.0.0.1:${internalPort}`;
+}
+
+function normalizeOrigin(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const cleaned = raw.trim().replace(/^["']|["']$/g, "").replace(/\/+$/, "");
+  if (!cleaned) return null;
+  try {
+    const parsed = new URL(cleaned);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    return parsed.origin.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function resolveRequestOrigin(request: NextRequest): string | null {
+  const rawForwardedProto = (request.headers.get("x-forwarded-proto") || "")
+    .split(",")[0]
+    .trim()
+    .toLowerCase();
+  const fallbackProto = request.nextUrl.protocol.replace(":", "").toLowerCase();
+  const proto =
+    rawForwardedProto === "http" || rawForwardedProto === "https"
+      ? rawForwardedProto
+      : fallbackProto;
+
+  const rawHost = (request.headers.get("host") || "").split(",")[0].trim();
+  const rawForwardedHost = (request.headers.get("x-forwarded-host") || "")
+    .split(",")[0]
+    .trim();
+  const isInternalHost =
+    !rawHost ||
+    rawHost.startsWith("127.0.0.1") ||
+    rawHost.startsWith("localhost") ||
+    rawHost.startsWith("0.0.0.0");
+  const host = !isInternalHost ? rawHost : rawForwardedHost || rawHost;
+  if (!host || (proto !== "http" && proto !== "https")) {
+    return null;
+  }
+  return normalizeOrigin(`${proto}://${host}`);
 }
 
 async function proxyRequest(
@@ -47,6 +90,23 @@ async function proxyRequest(
     const host = request.headers.get("host");
     if (host) {
       headers.set("x-forwarded-host", host);
+    }
+  }
+
+  const isMutation = !["GET", "HEAD", "OPTIONS"].includes(request.method.toUpperCase());
+  const sessionSecret = process.env.SESSION_SECRET?.trim();
+  if (isMutation && sessionSecret) {
+    const targetOrigin = resolveRequestOrigin(request);
+    const rawOrigin = request.headers.get("origin");
+    const claimedOrigin = rawOrigin
+      ? normalizeOrigin(rawOrigin)
+      : normalizeOrigin(request.headers.get("referer"));
+    if (targetOrigin && claimedOrigin && claimedOrigin === targetOrigin) {
+      const signature = createHmac("sha256", sessionSecret)
+        .update(`tj-proxy-origin:${targetOrigin}`)
+        .digest("hex");
+      headers.set("x-tj-proxy-origin", targetOrigin);
+      headers.set("x-tj-proxy-sig", signature);
     }
   }
 

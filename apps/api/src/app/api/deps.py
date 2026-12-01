@@ -1,15 +1,19 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlparse
 
+import structlog
 from bson import ObjectId
 from fastapi import Depends, HTTPException, Request, status
 
-from app.core.config import Settings
+from app.core.config import Settings, normalize_origin_url
 from app.core.security import SlidingWindowRateLimiter, hash_ip
 from app.services.auth_service import resolve_user_by_session_token
+
+logger = structlog.get_logger(__name__)
 
 
 @dataclass(slots=True)
@@ -46,6 +50,27 @@ def get_client_ip_hash(request: Request, settings: Settings) -> str | None:
     return hash_ip(client_ip, settings.session_secret.get_secret_value())
 
 
+def _has_verified_proxy_origin(
+    request: Request,
+    settings: Settings,
+    candidate_origin: str,
+) -> bool:
+    """Verify HMAC proof attached by the same-container Next.js BFF proxy for same-origin calls."""
+    proxy_origin = normalize_origin_url(request.headers.get("x-tj-proxy-origin") or "")
+    proxy_sig = (request.headers.get("x-tj-proxy-sig") or "").strip()
+    if not proxy_origin or not proxy_sig or proxy_origin != candidate_origin:
+        return False
+    secret = settings.session_secret.get_secret_value().strip()
+    if not secret:
+        return False
+    expected_sig = hmac.new(
+        secret.encode("utf-8"),
+        f"tj-proxy-origin:{proxy_origin}".encode(),
+        hashlib.sha256,
+    ).hexdigest()
+    return hmac.compare_digest(proxy_sig, expected_sig)
+
+
 def enforce_origin_on_mutation(request: Request, settings: Settings) -> None:
     """Validate Origin/Referer on browser mutating requests to mitigate CSRF."""
     if request.method in ("GET", "HEAD", "OPTIONS"):
@@ -53,10 +78,23 @@ def enforce_origin_on_mutation(request: Request, settings: Settings) -> None:
 
     origin = request.headers.get("origin")
     referer = request.headers.get("referer")
-    allowed = set(settings.cors_origins)
+    allowed = {
+        norm
+        for item in settings.cors_origins
+        if (norm := normalize_origin_url(item))
+    }
 
     if origin:
-        if origin.rstrip("/") not in allowed:
+        norm_origin = normalize_origin_url(origin)
+        if not norm_origin or (
+            norm_origin not in allowed
+            and not _has_verified_proxy_origin(request, settings, norm_origin)
+        ):
+            logger.warning(
+                "Blocked mutating request with unpermitted Origin",
+                origin=norm_origin,
+                allowed_origins=sorted(allowed),
+            )
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Origin not permitted",
@@ -64,9 +102,16 @@ def enforce_origin_on_mutation(request: Request, settings: Settings) -> None:
         return
 
     if referer:
-        parsed = urlparse(referer)
-        referer_origin = f"{parsed.scheme}://{parsed.netloc}".rstrip("/")
-        if referer_origin not in allowed:
+        referer_origin = normalize_origin_url(referer)
+        if not referer_origin or (
+            referer_origin not in allowed
+            and not _has_verified_proxy_origin(request, settings, referer_origin)
+        ):
+            logger.warning(
+                "Blocked mutating request with unpermitted Referer",
+                referer_origin=referer_origin,
+                allowed_origins=sorted(allowed),
+            )
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Referer origin not permitted",

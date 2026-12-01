@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from typing import Literal
+from urllib.parse import urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from cryptography.fernet import Fernet
@@ -15,6 +16,23 @@ LogFormat = Literal["json", "console"]
 
 _DEV_FERNET_KEY = "bG9jYWwtZGV2LWZlcm5ldC1rZXktMzItYnl0ZXMtMDA="
 _MONGODB_PLACEHOLDER_MARKERS = ("<db_user>", "<db_password>", "<cluster>", "replace-with")
+
+
+def normalize_origin_url(raw: str) -> str:
+    """Normalize an origin/URL string into canonical 'scheme://host[:port]' form."""
+    cleaned = raw.strip().strip("\"'").rstrip("/")
+    if not cleaned:
+        return ""
+    parsed = urlparse(cleaned)
+    if parsed.scheme in ("http", "https") and parsed.netloc:
+        scheme = parsed.scheme.lower()
+        host = parsed.netloc.lower()
+        if scheme == "https" and host.endswith(":443"):
+            host = host[:-4]
+        elif scheme == "http" and host.endswith(":80"):
+            host = host[:-3]
+        return f"{scheme}://{host}"
+    return cleaned
 
 
 class Settings(BaseSettings):
@@ -37,6 +55,7 @@ class Settings(BaseSettings):
     internal_api_port: int = Field(default=8000, ge=1, le=65535)
     app_public_url: str | None = None
     render_external_url: str | None = None
+    render_external_hostname: str | None = None
 
     # Security & Auth
     session_secret: SecretStr = Field(
@@ -96,14 +115,21 @@ class Settings(BaseSettings):
     worker_retry_backoff_seconds: int = Field(default=300, ge=30, le=3600)
     worker_run_missed_on_startup: bool = True
 
+    @field_validator("bootstrap_owner_password", mode="before")
+    @classmethod
+    def _empty_str_to_none(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
     @field_validator(
         "log_format",
         "app_public_url",
         "render_external_url",
+        "render_external_hostname",
         "cookie_secure",
         "allowed_origins",
         "bootstrap_owner_email",
-        "bootstrap_owner_password",
         "cloudinary_cloud_name",
         "cloudinary_api_key",
         "cloudinary_api_secret",
@@ -115,26 +141,54 @@ class Settings(BaseSettings):
         mode="before",
     )
     @classmethod
-    def _empty_str_to_none(cls, value: object) -> object:
-        if isinstance(value, str) and not value.strip():
-            return None
-        return value
+    def _clean_optional_str(cls, value: object) -> object:
+        if not isinstance(value, str):
+            return value
+        cleaned = value.strip()
+        if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ('"', "'"):
+            cleaned = cleaned[1:-1].strip()
+        return cleaned or None
+
+    @field_validator(
+        "mongodb_db_name",
+        "bootstrap_owner_timezone",
+        "bootstrap_owner_base_currency",
+        "worker_timezone",
+        "worker_schedule_cron",
+        "exness_access_point_url",
+        mode="before",
+    )
+    @classmethod
+    def _strip_surrounding_quotes(cls, value: object) -> object:
+        if not isinstance(value, str):
+            return value
+        cleaned = value.strip()
+        if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ('"', "'"):
+            cleaned = cleaned[1:-1].strip()
+        return cleaned
 
     @property
     def cors_origins(self) -> list[str]:
+        origins: list[str] = []
         if self.allowed_origins is not None and self.allowed_origins.strip():
-            return [
-                origin.strip().rstrip("/")
-                for origin in self.allowed_origins.split(",")
-                if origin.strip()
-            ]
-        inferred = [
-            url.strip().rstrip("/")
-            for url in (self.app_public_url, self.render_external_url)
-            if url and url.strip()
-        ]
-        if inferred:
-            return list(dict.fromkeys(inferred))
+            for raw_item in self.allowed_origins.split(","):
+                item = normalize_origin_url(raw_item)
+                if item:
+                    origins.append(item)
+
+        render_host_url = (
+            f"https://{self.render_external_hostname.strip()}"
+            if not self.render_external_url and self.render_external_hostname
+            else None
+        )
+        for url in (self.app_public_url, self.render_external_url, render_host_url):
+            if url and url.strip():
+                norm = normalize_origin_url(url)
+                if norm:
+                    origins.append(norm)
+
+        if origins:
+            return list(dict.fromkeys(origins))
         if self.app_env == "development":
             return ["http://localhost:3000"]
         return []
@@ -280,6 +334,16 @@ class Settings(BaseSettings):
                     "ALLOWED_ORIGINS (or APP_PUBLIC_URL / RENDER_EXTERNAL_URL) must define "
                     "at least one origin in staging/production"
                 )
+            for origin in self.cors_origins:
+                if "*" in origin:
+                    raise ValueError(
+                        "ALLOWED_ORIGINS cannot include wildcard '*' in staging/production"
+                    )
+                parsed_origin = urlparse(origin)
+                if parsed_origin.scheme not in ("http", "https") or not parsed_origin.netloc:
+                    raise ValueError(
+                        f"Invalid origin in ALLOWED_ORIGINS / public URL: {origin!r}"
+                    )
 
         return self
 

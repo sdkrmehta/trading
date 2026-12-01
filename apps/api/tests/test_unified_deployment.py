@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
 from datetime import UTC, datetime, timedelta
 
 import httpx
@@ -230,4 +232,91 @@ async def test_health_head_probe_and_empty_bootstrap_guard() -> None:
         status_res = await client.get("/api/v1/auth/status")
         assert status_res.status_code == 200
         assert status_res.json()["needs_setup"] is True
+
+
+def test_origin_normalization_handles_literal_quotes_and_merges_render_url() -> None:
+    prod_key = Fernet.generate_key().decode("utf-8")
+
+    # Literal quotes '""' entered into Render dashboard must not override RENDER_EXTERNAL_URL.
+    settings_quoted_empty = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        app_env="production",
+        session_secret="strong-production-random-session-secret-64-chars-xyz",
+        credentials_encryption_key=prod_key,
+        allowed_origins='""',
+        render_external_url="https://trading-journal-abc.onrender.com/",
+    )
+    assert settings_quoted_empty.cors_origins == ["https://trading-journal-abc.onrender.com"]
+
+    # Custom ALLOWED_ORIGINS merges alongside RENDER_EXTERNAL_URL and normalizes paths/quotes.
+    settings_merged = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        app_env="production",
+        session_secret="strong-production-random-session-secret-64-chars-xyz",
+        credentials_encryption_key=prod_key,
+        allowed_origins='"https://journal.example.com/login"',
+        render_external_hostname="trading-journal-abc.onrender.com",
+    )
+    assert settings_merged.cors_origins == [
+        "https://journal.example.com",
+        "https://trading-journal-abc.onrender.com",
+    ]
+
+    # Malformed non-URL origins fail loudly at preflight rather than failing silently at login.
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,  # type: ignore[call-arg]
+            app_env="production",
+            session_secret="strong-production-random-session-secret-64-chars-xyz",
+            credentials_encryption_key=prod_key,
+            allowed_origins="not-a-valid-origin",
+        )
+
+
+@pytest.mark.asyncio
+async def test_signed_bff_proxy_origin_allows_custom_domain_and_blocks_spoofed_csrf() -> None:
+    prod_secret = "production-grade-session-secret-minimum-32-chars"
+    prod_key = Fernet.generate_key().decode("utf-8")
+    custom_origin = "https://custom.trader-domain.com"
+    sig = hmac.new(
+        prod_secret.encode("utf-8"),
+        f"tj-proxy-origin:{custom_origin}".encode(),
+        hashlib.sha256,
+    ).hexdigest()
+
+    async with create_test_client(
+        app_env="production",
+        session_secret=prod_secret,
+        credentials_encryption_key=prod_key,
+        allowed_origins="https://trading-journal.onrender.com",
+    ) as (client, _mongo, _settings):
+        # 1. Same-origin custom domain verified by BFF proxy HMAC succeeds
+        setup_res = await client.post(
+            "/api/v1/auth/setup",
+            json={
+                "email": "owner@example.com",
+                "password": "StrongPassword123!",
+                "display_name": "Owner",
+            },
+            headers={
+                "Origin": custom_origin,
+                "x-tj-proxy-origin": custom_origin,
+                "x-tj-proxy-sig": sig,
+            },
+        )
+        assert setup_res.status_code == 201
+
+        # 2. Forged signature or cross-site origin is still rejected with 403
+        bad_sig_res = await client.post(
+            "/api/v1/auth/login",
+            json={"email": "owner@example.com", "password": "StrongPassword123!"},
+            headers={
+                "Origin": "https://evil.attacker.example",
+                "x-tj-proxy-origin": custom_origin,
+                "x-tj-proxy-sig": sig,
+            },
+        )
+        assert bad_sig_res.status_code == 403
+        assert bad_sig_res.json()["detail"] == "Origin not permitted"
+
 
