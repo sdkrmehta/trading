@@ -2,13 +2,19 @@ from __future__ import annotations
 
 from functools import lru_cache
 from typing import Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from cryptography.fernet import Fernet
-from pydantic import Field, SecretStr, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from app.core.cron import CronSchedule
 
 AppEnvironment = Literal["development", "staging", "production"]
 LogFormat = Literal["json", "console"]
+
+_DEV_FERNET_KEY = "bG9jYWwtZGV2LWZlcm5ldC1rZXktMzItYnl0ZXMtMDA="
+_MONGODB_PLACEHOLDER_MARKERS = ("<db_user>", "<db_password>", "<cluster>", "replace-with")
 
 
 class Settings(BaseSettings):
@@ -27,12 +33,17 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     log_format: LogFormat | None = None
 
+    # Unified single-container networking
+    internal_api_port: int = Field(default=8000, ge=1, le=65535)
+    app_public_url: str | None = None
+    render_external_url: str | None = None
+
     # Security & Auth
     session_secret: SecretStr = Field(
         default=SecretStr("dev-only-insecure-session-secret-change-me-32chars"),
     )
     credentials_encryption_key: SecretStr = Field(
-        default=SecretStr("bG9jYWwtZGV2LWZlcm5ldC1rZXktMzItYnl0ZXMtMDA="),
+        default=SecretStr(_DEV_FERNET_KEY),
     )
     session_cookie_name: str = "tj_session"
     session_ttl_hours: int = Field(default=168, ge=1, le=720)
@@ -40,7 +51,7 @@ class Settings(BaseSettings):
     auth_rate_limit_max_attempts: int = Field(default=10, ge=1, le=200)
     auth_rate_limit_window_seconds: int = Field(default=300, ge=10, le=3600)
     allow_open_registration: bool = False
-    allowed_origins: str = "http://localhost:3000"
+    allowed_origins: str | None = None
 
     # Optional first-run owner bootstrap
     bootstrap_owner_email: str | None = None
@@ -75,13 +86,58 @@ class Settings(BaseSettings):
     ai_monthly_cost_cap_usd: str = "25.00"
     ai_request_timeout_seconds: float = Field(default=45.0, ge=5.0, le=180.0)
 
+    # Background scheduler & worker configuration (Phase 7 unified worker)
+    worker_enabled: bool = True
+    worker_schedule_cron: str = "0 2 * * *"
+    worker_timezone: str = "UTC"
+    worker_poll_interval_seconds: int = Field(default=60, ge=10, le=3600)
+    worker_job_lease_seconds: int = Field(default=600, ge=60, le=3600)
+    worker_max_retries: int = Field(default=3, ge=1, le=10)
+    worker_retry_backoff_seconds: int = Field(default=300, ge=30, le=3600)
+    worker_run_missed_on_startup: bool = True
+
+    @field_validator(
+        "log_format",
+        "app_public_url",
+        "render_external_url",
+        "cookie_secure",
+        "allowed_origins",
+        "bootstrap_owner_email",
+        "bootstrap_owner_password",
+        "cloudinary_cloud_name",
+        "cloudinary_api_key",
+        "cloudinary_api_secret",
+        "exness_api_key",
+        "exness_private_key",
+        "gemini_api_key",
+        "groq_api_key",
+        "openrouter_api_key",
+        mode="before",
+    )
+    @classmethod
+    def _empty_str_to_none(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
     @property
     def cors_origins(self) -> list[str]:
-        return [
-            origin.strip().rstrip("/")
-            for origin in self.allowed_origins.split(",")
-            if origin.strip()
+        if self.allowed_origins is not None and self.allowed_origins.strip():
+            return [
+                origin.strip().rstrip("/")
+                for origin in self.allowed_origins.split(",")
+                if origin.strip()
+            ]
+        inferred = [
+            url.strip().rstrip("/")
+            for url in (self.app_public_url, self.render_external_url)
+            if url and url.strip()
         ]
+        if inferred:
+            return list(dict.fromkeys(inferred))
+        if self.app_env == "development":
+            return ["http://localhost:3000"]
+        return []
 
     @property
     def effective_cookie_secure(self) -> bool:
@@ -95,13 +151,23 @@ class Settings(BaseSettings):
             return self.log_format
         return "console" if self.app_env == "development" else "json"
 
+    @property
+    def cloudinary_configured(self) -> bool:
+        return bool(
+            (self.cloudinary_cloud_name or "").strip()
+            and self.cloudinary_api_key is not None
+            and self.cloudinary_api_key.get_secret_value().strip()
+            and self.cloudinary_api_secret is not None
+            and self.cloudinary_api_secret.get_secret_value().strip()
+        )
+
     @model_validator(mode="after")
     def validate_environment_guards(self) -> Settings:
         # Allow dev-placeholder in local development without breaking fresh .env copies,
         # while enforcing valid Fernet keys in staging/production and explicit keys.
         enc_key = self.credentials_encryption_key.get_secret_value().strip()
         if self.app_env == "development" and enc_key.startswith("replace-with"):
-            enc_key = "bG9jYWwtZGV2LWZlcm5ldC1rZXktMzItYnl0ZXMtMDA="
+            enc_key = _DEV_FERNET_KEY
             self.credentials_encryption_key = SecretStr(enc_key)
 
         try:
@@ -110,6 +176,86 @@ class Settings(BaseSettings):
             raise ValueError(
                 "CREDENTIALS_ENCRYPTION_KEY must be a valid 32-byte urlsafe base64 Fernet key"
             ) from exc
+
+        mongo_uri_val = self.mongodb_uri.get_secret_value().strip()
+        if not mongo_uri_val or any(m in mongo_uri_val for m in _MONGODB_PLACEHOLDER_MARKERS):
+            raise ValueError("MONGODB_URI must be set to a valid MongoDB connection string")
+        if not (
+            mongo_uri_val.startswith("mongodb://") or mongo_uri_val.startswith("mongodb+srv://")
+        ):
+            raise ValueError("MONGODB_URI must start with mongodb:// or mongodb+srv://")
+        if not self.mongodb_db_name.strip():
+            raise ValueError("MONGODB_DB_NAME must not be empty")
+
+        try:
+            ZoneInfo(self.worker_timezone)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError(
+                f"WORKER_TIMEZONE must be a valid IANA timezone: {self.worker_timezone}"
+            ) from exc
+
+        try:
+            CronSchedule.parse(self.worker_schedule_cron)
+        except ValueError as exc:
+            raise ValueError(f"WORKER_SCHEDULE_CRON is invalid: {exc}") from exc
+
+        cld_parts = [
+            bool((self.cloudinary_cloud_name or "").strip()),
+            bool(
+                self.cloudinary_api_key is not None
+                and self.cloudinary_api_key.get_secret_value().strip()
+            ),
+            bool(
+                self.cloudinary_api_secret is not None
+                and self.cloudinary_api_secret.get_secret_value().strip()
+            ),
+        ]
+        if any(cld_parts) and not all(cld_parts):
+            raise ValueError(
+                "Partial Cloudinary configuration: CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, "
+                "and CLOUDINARY_API_SECRET must all be set together"
+            )
+
+        has_exn_key = bool(
+            self.exness_api_key is not None and self.exness_api_key.get_secret_value().strip()
+        )
+        has_exn_priv = bool(
+            self.exness_private_key is not None
+            and self.exness_private_key.get_secret_value().strip()
+        )
+        if has_exn_key != has_exn_priv:
+            raise ValueError(
+                "EXNESS_API_KEY and EXNESS_PRIVATE_KEY must both be provided together"
+            )
+
+        has_boot_email = bool((self.bootstrap_owner_email or "").strip())
+        has_boot_pass = bool(
+            self.bootstrap_owner_password is not None
+            and self.bootstrap_owner_password.get_secret_value()
+        )
+        if has_boot_email != has_boot_pass:
+            raise ValueError(
+                "BOOTSTRAP_OWNER_EMAIL and BOOTSTRAP_OWNER_PASSWORD must both be provided together"
+            )
+        if (
+            self.bootstrap_owner_password is not None
+            and self.bootstrap_owner_password.get_secret_value()
+            and len(self.bootstrap_owner_password.get_secret_value()) < 10
+        ):
+            raise ValueError("BOOTSTRAP_OWNER_PASSWORD must be at least 10 characters")
+
+        for url_label, raw_url in (
+            ("APP_PUBLIC_URL", self.app_public_url),
+            ("RENDER_EXTERNAL_URL", self.render_external_url),
+        ):
+            if raw_url and raw_url.strip():
+                cleaned = raw_url.strip()
+                if "*" in cleaned or not (
+                    cleaned.startswith("http://") or cleaned.startswith("https://")
+                ):
+                    raise ValueError(
+                        f"{url_label} must be a valid http:// or https:// origin without wildcards"
+                    )
 
         if self.app_env in ("staging", "production"):
             session_val = self.session_secret.get_secret_value()
@@ -121,7 +267,7 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "SESSION_SECRET must be a strong >=32 char secret in staging/production"
                 )
-            if enc_key == "bG9jYWwtZGV2LWZlcm5ldC1rZXktMzItYnl0ZXMtMDA=":
+            if enc_key == _DEV_FERNET_KEY:
                 raise ValueError(
                     "CREDENTIALS_ENCRYPTION_KEY must not use dev placeholder in staging/production"
                 )
@@ -131,7 +277,8 @@ class Settings(BaseSettings):
                 )
             if not self.cors_origins:
                 raise ValueError(
-                    "ALLOWED_ORIGINS must define at least one origin in staging/production"
+                    "ALLOWED_ORIGINS (or APP_PUBLIC_URL / RENDER_EXTERNAL_URL) must define "
+                    "at least one origin in staging/production"
                 )
 
         return self

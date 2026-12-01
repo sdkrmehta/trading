@@ -11,6 +11,7 @@ router = APIRouter(prefix="/health", tags=["health"])
 
 
 @router.get("", response_model=HealthResponse)
+@router.head("", include_in_schema=False)
 async def liveness(settings: Settings = Depends(get_app_settings)) -> HealthResponse:
     """Fast process liveness endpoint for Render and load balancers."""
     return HealthResponse(

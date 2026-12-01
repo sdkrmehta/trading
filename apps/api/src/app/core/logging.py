@@ -16,6 +16,7 @@ _SENSITIVE_KEY_FRAGMENTS = (
     "secret",
     "token",
     "api_key",
+    "api-key",
     "apikey",
     "x-goog-api-key",
     "gemini_api_key",

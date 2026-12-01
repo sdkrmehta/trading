@@ -1,0 +1,38 @@
+# Secrets & local environment files (NEVER copy into Docker image)
+.env
+.env.*
+!.env.example
+
+# VCS & CI
+.git
+.gitignore
+.gitattributes
+.github
+
+# Python artifacts & virtualenvs
+**/__pycache__
+**/*.py[cod]
+**/.venv
+**/venv
+**/.pytest_cache
+**/.mypy_cache
+**/.ruff_cache
+**/.coverage
+**/htmlcov
+
+# Node / Next.js artifacts
+**/node_modules
+apps/web/.next
+apps/web/out
+apps/web/coverage
+apps/web/tsconfig.tsbuildinfo
+
+# Docs & local development helpers
+*.md
+!README.md
+trading_project_blueprint.pdf
+docker-compose.yml
+render.yaml
+npm-debug.log*
+.DS_Store
+Thumbs.db

@@ -1,117 +1,118 @@
-# Render Blueprint for Trading Journal (Phase 7 Production Release)
-# Deploy separate Render environments (staging / production) using distinct
-# MongoDB Atlas databases, Cloudinary product environments, and secret env vars.
+# Unified Render Blueprint for Personal Multi-Asset Trading Journal
+# Deploys the complete Next.js frontend, FastAPI backend, and cron-scheduled worker
+# inside ONE Docker-based Render Web Service behind ONE public URL.
 
 services:
   - type: web
-    name: trading-journal-api
-    runtime: python
-    rootDir: apps/api
+    name: trading-journal
+    runtime: docker
     plan: starter
+    branch: main
+    autoDeploy: true
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
     healthCheckPath: /api/v1/health
-    buildCommand: pip install uv && uv sync --frozen --no-dev
-    startCommand: uv run uvicorn app.main:app --host 0.0.0.0 --port $PORT
     envVars:
+      # --- Environment & Runtime ---
       - key: APP_ENV
         value: production
+      - key: APP_NAME
+        value: Trading Journal API
       - key: LOG_LEVEL
         value: INFO
-      - key: ALLOW_OPEN_REGISTRATION
-        value: "false"
+      - key: LOG_FORMAT
+        value: json
+      - key: NODE_ENV
+        value: production
+      - key: INTERNAL_API_PORT
+        value: "8000"
+
+      # --- Database (MongoDB Atlas) ---
       - key: MONGODB_URI
         sync: false
       - key: MONGODB_DB_NAME
         value: trading_journal_prod
+
+      # --- Authentication & Security ---
       - key: SESSION_SECRET
         generateValue: true
       - key: CREDENTIALS_ENCRYPTION_KEY
         sync: false
+      - key: SESSION_COOKIE_NAME
+        value: tj_session
+      - key: SESSION_TTL_HOURS
+        value: "168"
+      - key: ALLOW_OPEN_REGISTRATION
+        value: "false"
+      - key: AUTH_RATE_LIMIT_MAX_ATTEMPTS
+        value: "10"
+      - key: AUTH_RATE_LIMIT_WINDOW_SECONDS
+        value: "300"
+      # Leave empty to automatically permit Render's RENDER_EXTERNAL_URL,
+      # or set comma-separated origins (e.g. https://journal.yourdomain.com).
       - key: ALLOWED_ORIGINS
-        sync: false
-      - key: CLOUDINARY_CLOUD_NAME
-        sync: false
-      - key: CLOUDINARY_API_KEY
-        sync: false
-      - key: CLOUDINARY_API_SECRET
-        sync: false
-      - key: EXNESS_API_KEY
-        sync: false
-      - key: EXNESS_PRIVATE_KEY
-        sync: false
-      - key: EXNESS_ACCESS_POINT_URL
-        value: https://api.exness-api.com
-      - key: AI_DEFAULT_PROVIDER
-        value: gemini
-      - key: AI_DEFAULT_MODEL
-        value: gemini-3.8-flash
-      - key: GEMINI_API_KEY
-        sync: false
-      - key: GROQ_API_KEY
-        sync: false
-      - key: OPENROUTER_API_KEY
-        sync: false
-      - key: AI_DAILY_COST_CAP_USD
-        value: "2.00"
-      - key: AI_MONTHLY_COST_CAP_USD
-        value: "25.00"
+        value: ""
+      - key: APP_PUBLIC_URL
+        value: ""
+
+      # --- Optional First-Run Owner Bootstrap (leave empty to use /setup UI) ---
       - key: BOOTSTRAP_OWNER_EMAIL
-        sync: false
+        value: ""
       - key: BOOTSTRAP_OWNER_PASSWORD
-        sync: false
+        value: ""
       - key: BOOTSTRAP_OWNER_TIMEZONE
         value: UTC
       - key: BOOTSTRAP_OWNER_BASE_CURRENCY
         value: USD
 
-  - type: web
-    name: trading-journal-web
-    runtime: node
-    rootDir: apps/web
-    plan: starter
-    buildCommand: npm ci --include=dev && npm run build
-    startCommand: npm run start -- -p $PORT
-    envVars:
-      - key: NODE_ENV
-        value: production
-      # Server-only proxy target pointing to the FastAPI web service URL.
-      # Keeping requests same-origin through Next.js ensures HttpOnly cookies
-      # work cleanly even on *.onrender.com subdomains.
-      - key: API_BASE_URL
-        sync: false
-
-  # Scheduled maintenance job (FX sync + incremental Exness sync + encrypted backup to Cloudinary)
-  # Remove this block if deploying without Render Cron Jobs and trigger sync/backup from the UI.
-  - type: cron
-    name: trading-journal-cron
-    runtime: python
-    rootDir: apps/api
-    schedule: "0 2 * * *"
-    buildCommand: pip install uv && uv sync --frozen --no-dev
-    startCommand: uv run python -m app.worker --once
-    envVars:
-      - key: APP_ENV
-        value: production
-      - key: LOG_LEVEL
-        value: INFO
-      - key: MONGODB_URI
-        sync: false
-      - key: MONGODB_DB_NAME
-        value: trading_journal_prod
-      - key: SESSION_SECRET
-        sync: false
-      - key: CREDENTIALS_ENCRYPTION_KEY
-        sync: false
-      - key: ALLOWED_ORIGINS
-        sync: false
+      # --- Cloudinary Media & Encrypted Backup Storage (Server-Side Only) ---
       - key: CLOUDINARY_CLOUD_NAME
         sync: false
       - key: CLOUDINARY_API_KEY
         sync: false
       - key: CLOUDINARY_API_SECRET
         sync: false
+
+      # --- AI Integrations (Optional; can also be configured per user in Settings UI) ---
+      - key: AI_DEFAULT_PROVIDER
+        value: gemini
+      - key: AI_DEFAULT_MODEL
+        value: gemini-3.8-flash
+      - key: GEMINI_API_KEY
+        value: ""
+      - key: GROQ_API_KEY
+        value: ""
+      - key: OPENROUTER_API_KEY
+        value: ""
+      - key: AI_DAILY_COST_CAP_USD
+        value: "2.00"
+      - key: AI_MONTHLY_COST_CAP_USD
+        value: "25.00"
+      - key: AI_REQUEST_TIMEOUT_SECONDS
+        value: "45"
+
+      # --- Exness Read-Only API (Optional env_vars mode; encrypted_db also available in UI) ---
       - key: EXNESS_API_KEY
-        sync: false
+        value: ""
       - key: EXNESS_PRIVATE_KEY
-        sync: false
+        value: ""
       - key: EXNESS_ACCESS_POINT_URL
         value: https://api.exness-api.com
+
+      # --- Integrated Background Scheduler & Worker ---
+      - key: WORKER_ENABLED
+        value: "true"
+      - key: WORKER_SCHEDULE_CRON
+        value: "0 2 * * *"
+      - key: WORKER_TIMEZONE
+        value: UTC
+      - key: WORKER_POLL_INTERVAL_SECONDS
+        value: "60"
+      - key: WORKER_JOB_LEASE_SECONDS
+        value: "600"
+      - key: WORKER_MAX_RETRIES
+        value: "3"
+      - key: WORKER_RETRY_BACKOFF_SECONDS
+        value: "300"
+      - key: WORKER_RUN_MISSED_ON_STARTUP
+        value: "true"

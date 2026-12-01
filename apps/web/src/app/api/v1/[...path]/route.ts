@@ -3,7 +3,12 @@ import { NextRequest, NextResponse } from "next/server";
 export const dynamic = "force-dynamic";
 
 function getApiBaseUrl(): string {
-  return (process.env.API_BASE_URL || "http://localhost:8000").replace(/\/+$/, "");
+  const configured = process.env.API_BASE_URL?.trim();
+  if (configured) {
+    return configured.replace(/\/+$/, "");
+  }
+  const internalPort = (process.env.INTERNAL_API_PORT || "8000").trim();
+  return `http://127.0.0.1:${internalPort}`;
 }
 
 async function proxyRequest(
@@ -24,6 +29,11 @@ async function proxyRequest(
     "user-agent",
     "x-request-id",
     "authorization",
+    "x-forwarded-for",
+    "x-forwarded-proto",
+    "x-forwarded-host",
+    "x-forwarded-port",
+    "x-real-ip",
   ];
 
   for (const name of forwardHeaders) {
@@ -33,9 +43,11 @@ async function proxyRequest(
     }
   }
 
-  const forwardedFor = request.headers.get("x-forwarded-for");
-  if (forwardedFor) {
-    headers.set("x-forwarded-for", forwardedFor);
+  if (!headers.has("x-forwarded-host")) {
+    const host = request.headers.get("host");
+    if (host) {
+      headers.set("x-forwarded-host", host);
+    }
   }
 
   const hasBody = !["GET", "HEAD"].includes(request.method);
@@ -103,7 +115,9 @@ async function proxyRequest(
 }
 
 export const GET = proxyRequest;
+export const HEAD = proxyRequest;
 export const POST = proxyRequest;
 export const PUT = proxyRequest;
 export const PATCH = proxyRequest;
 export const DELETE = proxyRequest;
+export const OPTIONS = proxyRequest;

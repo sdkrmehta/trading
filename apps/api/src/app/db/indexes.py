@@ -247,6 +247,12 @@ COLLECTION_INDEXES: dict[str, list[IndexModel]] = {
             [("status", ASCENDING), ("lease_expires_at", ASCENDING), ("run_after", ASCENDING)],
             name="idx_jobs_lease",
         ),
+        IndexModel(
+            [("job_type", ASCENDING), ("schedule_key", ASCENDING)],
+            unique=True,
+            partialFilterExpression={"schedule_key": {"$type": "string"}},
+            name="uq_jobs_schedule_key",
+        ),
         IndexModel([("user_id", ASCENDING), ("created_at", DESCENDING)], name="idx_jobs_user"),
     ],
     "market_candles": [

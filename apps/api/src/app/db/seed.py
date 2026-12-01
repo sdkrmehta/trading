@@ -14,7 +14,12 @@ logger = structlog.get_logger(__name__)
 
 async def bootstrap_owner_from_env(db: Any, settings: Settings) -> bool:
     """Optionally bootstrap the initial owner user from env vars when DB has zero users."""
-    if not settings.bootstrap_owner_email or settings.bootstrap_owner_password is None:
+    if (
+        not settings.bootstrap_owner_email
+        or not settings.bootstrap_owner_email.strip()
+        or settings.bootstrap_owner_password is None
+        or not settings.bootstrap_owner_password.get_secret_value()
+    ):
         return False
 
     user_count = await db["users"].count_documents({})
