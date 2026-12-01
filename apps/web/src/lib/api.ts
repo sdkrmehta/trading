@@ -11,7 +11,11 @@ import type {
   ChecklistItemDef,
   ChecklistResponseItem,
   CostBasisMethod,
+  DecimalFormat,
   HealthStatus,
+  ImportBatch,
+  ImportPreset,
+  ImportPreviewResponse,
   Instrument,
   JournalEntry,
   JournalSession,
@@ -22,6 +26,7 @@ import type {
   PsychologyReport,
   ReadinessStatus,
   ScreenshotStage,
+  StatementExpectedTotals,
   StrategyPlaybook,
   TradeDetailResponse,
   TradeDirection,
@@ -547,3 +552,70 @@ export function createCashMovement(payload: {
 
 export const EXPORT_TRADES_CSV_URL = "/api/v1/exports/trades.csv";
 export const EXPORT_BACKUP_JSON_URL = "/api/v1/exports/backup.json";
+
+// --- CSV / Excel Imports ---
+function buildImportFormData(payload: {
+  file: File;
+  account_id: string;
+  preset?: ImportPreset;
+  source_timezone?: string;
+  decimal_format?: DecimalFormat;
+  sheet_name?: string;
+  mapping?: Record<string, string>;
+  expected_totals?: StatementExpectedTotals;
+}): FormData {
+  const form = new FormData();
+  form.append("file", payload.file);
+  form.append("account_id", payload.account_id);
+  form.append("preset", payload.preset ?? "auto");
+  form.append("source_timezone", payload.source_timezone ?? "UTC");
+  form.append("decimal_format", payload.decimal_format ?? "dot");
+  if (payload.sheet_name) form.append("sheet_name", payload.sheet_name);
+  if (payload.mapping) form.append("mapping_json", JSON.stringify(payload.mapping));
+  if (payload.expected_totals) {
+    form.append("expected_totals_json", JSON.stringify(payload.expected_totals));
+  }
+  return form;
+}
+
+export function previewImport(payload: {
+  file: File;
+  account_id: string;
+  preset?: ImportPreset;
+  source_timezone?: string;
+  decimal_format?: DecimalFormat;
+  sheet_name?: string;
+  mapping?: Record<string, string>;
+  expected_totals?: StatementExpectedTotals;
+}): Promise<ImportPreviewResponse> {
+  return requestJson<ImportPreviewResponse>("/imports/preview", {
+    method: "POST",
+    body: buildImportFormData(payload),
+  });
+}
+
+export function commitImport(payload: {
+  file: File;
+  account_id: string;
+  preset?: ImportPreset;
+  source_timezone?: string;
+  decimal_format?: DecimalFormat;
+  sheet_name?: string;
+  mapping?: Record<string, string>;
+  expected_totals?: StatementExpectedTotals;
+}): Promise<ImportBatch> {
+  return requestJson<ImportBatch>("/imports/commit", {
+    method: "POST",
+    body: buildImportFormData(payload),
+  });
+}
+
+export function listImportBatches(): Promise<ImportBatch[]> {
+  return requestJson<ImportBatch[]>("/imports/batches", { cache: "no-store" });
+}
+
+export function rollbackImportBatch(batchId: string): Promise<ImportBatch> {
+  return requestJson<ImportBatch>(`/imports/batches/${batchId}/rollback`, {
+    method: "POST",
+  });
+}

@@ -182,6 +182,12 @@ function JournalContent({ user }: { user: UserProfile }) {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <Link
+            href="/connections"
+            className="rounded border border-border bg-surface px-3 py-1.5 text-xs text-ink hover:bg-elevated"
+          >
+            Import CSV / Excel
+          </Link>
           <a
             href={EXPORT_TRADES_CSV_URL}
             className="inline-flex items-center gap-1.5 rounded border border-border bg-surface px-3 py-1.5 text-xs text-ink hover:bg-elevated"

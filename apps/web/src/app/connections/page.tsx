@@ -2,6 +2,7 @@
 
 import React, { useCallback, useEffect, useState } from "react";
 import { AppShell } from "@/components/AppShell";
+import { ImportWizard } from "@/components/ImportWizard";
 import {
   ApiError,
   createAccount,
@@ -264,32 +265,21 @@ function ConnectionsContent() {
             </div>
           </div>
 
-          <div className="grid gap-4 sm:grid-cols-2">
-            <div className="rounded-lg border border-border bg-surface p-4">
-              <div className="flex items-center justify-between">
-                <h3 className="text-xs font-semibold">CSV / Excel Importer</h3>
-                <span className="rounded border border-border px-1.5 py-0.5 font-mono text-[10px] text-accent">
-                  PHASE 1B
-                </span>
-              </div>
-              <p className="mt-1 text-xs text-muted">
-                Column mapper, duplicate detection, batch rollback, and statement reconciliation.
-              </p>
+          <div className="rounded-lg border border-border bg-surface p-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-xs font-semibold">Exness Read-Only API Sync</h3>
+              <span className="rounded border border-border px-1.5 py-0.5 font-mono text-[10px] text-accent">
+                PHASE 2
+              </span>
             </div>
-            <div className="rounded-lg border border-border bg-surface p-4">
-              <div className="flex items-center justify-between">
-                <h3 className="text-xs font-semibold">Exness Read-Only API Sync</h3>
-                <span className="rounded border border-border px-1.5 py-0.5 font-mono text-[10px] text-accent">
-                  PHASE 2
-                </span>
-              </div>
-              <p className="mt-1 text-xs text-muted">
-                Ed25519 signed deals/orders sync, cursor pagination, and snapshot reconciliation.
-              </p>
-            </div>
+            <p className="mt-1 text-xs text-muted">
+              Ed25519 signed deals/orders sync, cursor pagination, and snapshot reconciliation.
+            </p>
           </div>
         </div>
       </div>
+
+      <ImportWizard accounts={accounts} onImported={() => void loadAll()} />
 
       {/* Cash Movements & Instrument Registry */}
       <div className="grid gap-6 lg:grid-cols-2">

@@ -76,6 +76,16 @@ COLLECTION_INDEXES: dict[str, list[IndexModel]] = {
             name="uq_executions_ext_deal",
         ),
         IndexModel(
+            [("user_id", ASCENDING), ("account_id", ASCENDING), ("source_fingerprint", ASCENDING)],
+            unique=True,
+            partialFilterExpression={"source_fingerprint": {"$type": "string"}},
+            name="uq_executions_fingerprint",
+        ),
+        IndexModel(
+            [("user_id", ASCENDING), ("import_batch_id", ASCENDING)],
+            name="idx_executions_batch",
+        ),
+        IndexModel(
             [("user_id", ASCENDING), ("account_id", ASCENDING), ("event_time", DESCENDING)],
             name="idx_executions_time",
         ),
@@ -187,6 +197,16 @@ COLLECTION_INDEXES: dict[str, list[IndexModel]] = {
         IndexModel(
             [("user_id", ASCENDING), ("account_id", ASCENDING), ("event_time", DESCENDING)],
             name="idx_cash_user_acct",
+        ),
+        IndexModel(
+            [("user_id", ASCENDING), ("account_id", ASCENDING), ("source_fingerprint", ASCENDING)],
+            unique=True,
+            partialFilterExpression={"source_fingerprint": {"$type": "string"}},
+            name="uq_cash_fingerprint",
+        ),
+        IndexModel(
+            [("user_id", ASCENDING), ("import_batch_id", ASCENDING)],
+            name="idx_cash_batch",
         ),
     ],
     "fx_rates": [

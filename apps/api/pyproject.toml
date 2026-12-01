@@ -14,6 +14,7 @@ dependencies = [
     "cryptography>=43.0.0",
     "email-validator>=2.2.0",
     "fastapi>=0.115.0",
+    "openpyxl>=3.1.5",
     "pillow>=11.0.0",
     "pydantic>=2.9.0",
     "pydantic-settings>=2.6.0",
@@ -61,5 +62,5 @@ mypy_path = "src"
 plugins = ["pydantic.mypy"]
 
 [[tool.mypy.overrides]]
-module = ["argon2.*", "boto3.*", "botocore.*", "pymongo.*", "bson.*"]
+module = ["argon2.*", "boto3.*", "botocore.*", "openpyxl.*", "pymongo.*", "bson.*"]
 ignore_missing_imports = true

@@ -397,3 +397,86 @@ export interface CashMovement {
   notes: string;
   created_at: string;
 }
+
+export type ImportPreset =
+  | "auto"
+  | "exness_mt5_deals"
+  | "generic_executions"
+  | "generic_roundtrips";
+
+export type DecimalFormat = "dot" | "comma";
+
+export interface StatementExpectedTotals {
+  expected_net_pnl?: string | null;
+  expected_commission?: string | null;
+  expected_swap?: string | null;
+  expected_cash_flow?: string | null;
+}
+
+export interface ImportRowPreview {
+  row_number: number;
+  status: "valid" | "duplicate" | "error" | "unknown_symbol" | "cash_movement";
+  symbol: string;
+  side: string;
+  qty: string;
+  price: string;
+  event_time_utc: string;
+  commission: string;
+  swap: string;
+  broker_reported_pnl: string | null;
+  error: string | null;
+}
+
+export interface ImportComputedTotals {
+  execution_rows: number;
+  cash_movement_rows: number;
+  duplicate_rows: number;
+  error_rows: number;
+  unknown_symbol_rows: number;
+  total_commission: string;
+  total_swap: string;
+  total_other_fees: string;
+  total_broker_pnl: string;
+  total_cash_flow: string;
+}
+
+export interface ImportPreviewResponse {
+  filename: string;
+  file_hash: string;
+  detected_preset: "exness_mt5_deals" | "generic_executions" | "generic_roundtrips";
+  sheet_names: string[];
+  selected_sheet: string | null;
+  headers: string[];
+  suggested_mapping: Record<string, string>;
+  total_rows: number;
+  unknown_symbols: string[];
+  computed_totals: ImportComputedTotals;
+  reconciliation_warnings: string[];
+  sample_rows: ImportRowPreview[];
+  raw_sample_rows: Record<string, string>[];
+}
+
+export interface ImportBatch {
+  id: string;
+  user_id: string;
+  account_id: string;
+  filename: string;
+  file_hash: string;
+  preset_used: string;
+  source_timezone: string;
+  decimal_format: DecimalFormat;
+  status: "committed" | "rolled_back";
+  total_rows: number;
+  imported_executions_count: number;
+  imported_cash_count: number;
+  reconstructed_trades_count: number;
+  skipped_duplicate_count: number;
+  error_row_count: number;
+  unknown_symbols: string[];
+  skipped_rows: ImportRowPreview[];
+  computed_totals: ImportComputedTotals;
+  statement_expected_totals: StatementExpectedTotals | null;
+  reconciliation_warnings: string[];
+  created_at: string;
+  rolled_back_at: string | null;
+}

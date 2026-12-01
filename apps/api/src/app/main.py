@@ -16,6 +16,7 @@ from app.api.routes import (
     cash,
     exports,
     health,
+    imports,
     instruments,
     journal,
     media,
@@ -148,6 +149,7 @@ def create_app(
     app.include_router(media.router, prefix="/api/v1")
     app.include_router(cash.router, prefix="/api/v1")
     app.include_router(exports.router, prefix="/api/v1")
+    app.include_router(imports.router, prefix="/api/v1")
     return app
 
 
