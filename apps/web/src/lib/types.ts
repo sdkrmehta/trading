@@ -480,3 +480,68 @@ export interface ImportBatch {
   created_at: string;
   rolled_back_at: string | null;
 }
+
+export interface ExnessAccountStatus {
+  account_id: string;
+  account_name: string;
+  external_account_id: string;
+  access_point_url: string;
+  credential_mode: "encrypted_db" | "env_vars" | "none";
+  api_key_masked: string | null;
+  has_credentials: boolean;
+  read_only_scope: boolean;
+  accounting_mode: AccountingMode;
+  account_currency: string;
+  history_max_days: number | null;
+  last_sync_at: string | null;
+  last_sync_status: string | null;
+  last_cursor: string | null;
+  history_coverage_warning: string | null;
+  reconciliation_warnings: string[];
+}
+
+export interface ExnessConnectionTestResponse {
+  ok: boolean;
+  external_account_id: string;
+  account_currency: string;
+  accounting_mode: AccountingMode;
+  history_max_days: number | null;
+  max_deals_per_request: number;
+  unsupported_markets_note: string;
+  warnings: string[];
+}
+
+export interface SyncJob {
+  id: string;
+  account_id: string;
+  connector: string;
+  status: "running" | "succeeded" | "failed" | "rate_limited";
+  started_at: string;
+  completed_at: string | null;
+  cursor: string | null;
+  deals_fetched: number;
+  orders_fetched: number;
+  executions_imported: number;
+  cash_imported: number;
+  duplicates_skipped: number;
+  reconstructed_trades: number;
+  unknown_symbols: string[];
+  reconciliation_warnings: string[];
+  errors: string[];
+}
+
+export interface ExnessSyncHealth {
+  account: ExnessAccountStatus;
+  recent_jobs: SyncJob[];
+}
+
+export interface DataQualityDashboard {
+  total_trades: number;
+  complete_fees_pct: string;
+  broker_linked_pct: string;
+  unresolved_symbols: string[];
+  unknown_timezone_accounts: number;
+  duplicate_events_prevented: number;
+  unclassified_trades: number;
+  sync_failures_count: number;
+}

@@ -32,7 +32,7 @@ export const NAV_ITEMS: NavItem[] = [
   { label: "Plan", href: "/plan", icon: Compass },
   { label: "Analytics", href: "/analytics", icon: BarChart3, phaseBadge: "P3" },
   { label: "AI Coach", href: "/ai-coach", icon: Bot, phaseBadge: "P4" },
-  { label: "Connections", href: "/connections", icon: Link2, phaseBadge: "P2" },
+  { label: "Connections", href: "/connections", icon: Link2 },
   { label: "Settings", href: "/settings", icon: Settings },
 ];
 
@@ -116,7 +116,7 @@ export function AppShell({ children }: AppShellProps) {
         <div className="flex h-14 items-center justify-between border-b border-border px-4">
           <div>
             <div className="text-sm font-semibold tracking-tight">Trading Journal</div>
-            <div className="font-mono text-[11px] text-muted">PHASE 1B IMPORTS</div>
+            <div className="font-mono text-[11px] text-muted">PHASE 2 EXNESS SYNC</div>
           </div>
         </div>
 

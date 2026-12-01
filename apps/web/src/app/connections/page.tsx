@@ -2,6 +2,7 @@
 
 import React, { useCallback, useEffect, useState } from "react";
 import { AppShell } from "@/components/AppShell";
+import { ExnessConnectorPanel } from "@/components/ExnessConnectorPanel";
 import { ImportWizard } from "@/components/ImportWizard";
 import {
   ApiError,
@@ -265,19 +266,13 @@ function ConnectionsContent() {
             </div>
           </div>
 
-          <div className="rounded-lg border border-border bg-surface p-4">
-            <div className="flex items-center justify-between">
-              <h3 className="text-xs font-semibold">Exness Read-Only API Sync</h3>
-              <span className="rounded border border-border px-1.5 py-0.5 font-mono text-[10px] text-accent">
-                PHASE 2
-              </span>
-            </div>
-            <p className="mt-1 text-xs text-muted">
-              Ed25519 signed deals/orders sync, cursor pagination, and snapshot reconciliation.
-            </p>
+          <div className="rounded-lg border border-border bg-surface p-4 text-xs text-muted">
+            Exness read-only API connector and CSV/Excel importer are active below.
           </div>
         </div>
       </div>
+
+      <ExnessConnectorPanel onSynced={() => void loadAll()} />
 
       <ImportWizard accounts={accounts} onImported={() => void loadAll()} />
 

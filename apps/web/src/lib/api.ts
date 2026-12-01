@@ -11,7 +11,11 @@ import type {
   ChecklistItemDef,
   ChecklistResponseItem,
   CostBasisMethod,
+  DataQualityDashboard,
   DecimalFormat,
+  ExnessAccountStatus,
+  ExnessConnectionTestResponse,
+  ExnessSyncHealth,
   HealthStatus,
   ImportBatch,
   ImportPreset,
@@ -28,6 +32,7 @@ import type {
   ScreenshotStage,
   StatementExpectedTotals,
   StrategyPlaybook,
+  SyncJob,
   TradeDetailResponse,
   TradeDirection,
   TradeListResponse,
@@ -618,4 +623,53 @@ export function rollbackImportBatch(batchId: string): Promise<ImportBatch> {
   return requestJson<ImportBatch>(`/imports/batches/${batchId}/rollback`, {
     method: "POST",
   });
+}
+
+// --- Exness Connector & Data Quality ---
+export function listExnessAccounts(): Promise<ExnessAccountStatus[]> {
+  return requestJson<ExnessAccountStatus[]>("/connectors/exness", { cache: "no-store" });
+}
+
+export function connectExnessAccount(payload: {
+  account_id?: string;
+  account_name?: string;
+  external_account_id: string;
+  access_point_url: string;
+  credential_mode: "encrypted_db" | "env_vars";
+  api_key?: string;
+  private_key?: string;
+  read_only_confirmed: boolean;
+}): Promise<ExnessAccountStatus> {
+  return requestJson<ExnessAccountStatus>("/connectors/exness/connect", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function testExnessAccount(accountId: string): Promise<ExnessConnectionTestResponse> {
+  return requestJson<ExnessConnectionTestResponse>(`/connectors/exness/${accountId}/test`, {
+    method: "POST",
+  });
+}
+
+export function syncExnessAccount(accountId: string): Promise<SyncJob> {
+  return requestJson<SyncJob>(`/connectors/exness/${accountId}/sync`, {
+    method: "POST",
+  });
+}
+
+export function getExnessSyncHealth(accountId: string): Promise<ExnessSyncHealth> {
+  return requestJson<ExnessSyncHealth>(`/connectors/exness/${accountId}/health`, {
+    cache: "no-store",
+  });
+}
+
+export function revokeExnessCredentials(accountId: string): Promise<ExnessAccountStatus> {
+  return requestJson<ExnessAccountStatus>(`/connectors/exness/${accountId}/credentials`, {
+    method: "DELETE",
+  });
+}
+
+export function getDataQualityDashboard(): Promise<DataQualityDashboard> {
+  return requestJson<DataQualityDashboard>("/quality", { cache: "no-store" });
 }

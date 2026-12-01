@@ -15,7 +15,7 @@ class Settings(BaseSettings):
     """Typed environment settings with strict staging/production guards."""
 
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=(".env", "../../.env"),
         env_file_encoding="utf-8",
         extra="ignore",
         case_sensitive=False,
@@ -58,6 +58,11 @@ class Settings(BaseSettings):
     s3_bucket: str = "trading-journal-media-dev"
     s3_access_key_id: str | None = None
     s3_secret_access_key: SecretStr | None = None
+
+    # Optional env-backed read-only Exness API credentials (Phase 2)
+    exness_api_key: SecretStr | None = None
+    exness_private_key: SecretStr | None = None
+    exness_access_point_url: str = "https://api.exness-api.com"
 
     @property
     def cors_origins(self) -> list[str]:
