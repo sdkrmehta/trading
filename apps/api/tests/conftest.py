@@ -1,0 +1,260 @@
+from __future__ import annotations
+
+import copy
+import os
+import re
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from typing import Any
+
+import pytest
+from bson import ObjectId
+from httpx import ASGITransport, AsyncClient
+from pymongo import DESCENDING, IndexModel
+from pymongo.errors import DuplicateKeyError
+
+from app.core.config import Settings
+from app.db.mongo import MongoManager
+from app.main import create_app
+
+
+@dataclass
+class _InsertOneResult:
+    inserted_id: ObjectId
+
+
+@dataclass
+class _UpdateResult:
+    matched_count: int
+    modified_count: int
+
+
+@dataclass
+class _DeleteResult:
+    deleted_count: int
+
+
+def _get_nested(doc: dict[str, Any], dotted_key: str) -> Any:
+    current: Any = doc
+    for part in dotted_key.split("."):
+        if isinstance(current, dict) and part in current:
+            current = current[part]
+        else:
+            return None
+    return current
+
+
+def _matches(doc: dict[str, Any], query: dict[str, Any]) -> bool:
+    for key, expected in query.items():
+        actual = _get_nested(doc, key)
+        if isinstance(expected, dict) and "$type" in expected:
+            if expected["$type"] == "string" and not isinstance(actual, str):
+                return False
+            continue
+        if actual != expected:
+            return False
+    return True
+
+
+class _InMemoryCursor:
+    def __init__(self, docs: list[dict[str, Any]]) -> None:
+        self._docs = docs
+        self._sort_key: str | None = None
+        self._sort_dir: int = 1
+        self._skip: int = 0
+        self._limit: int | None = None
+
+    def sort(self, key: str, direction: int = 1) -> _InMemoryCursor:
+        self._sort_key = key
+        self._sort_dir = direction
+        return self
+
+    def skip(self, count: int) -> _InMemoryCursor:
+        self._skip = count
+        return self
+
+    def limit(self, count: int) -> _InMemoryCursor:
+        self._limit = count
+        return self
+
+    async def to_list(self, length: int | None = None) -> list[dict[str, Any]]:
+        rows = [copy.deepcopy(doc) for doc in self._docs]
+        if self._sort_key is not None:
+            rows.sort(
+                key=lambda d: _get_nested(d, self._sort_key) or "",
+                reverse=(self._sort_dir == DESCENDING or self._sort_dir < 0),
+            )
+        rows = rows[self._skip :]
+        cap = self._limit if self._limit is not None else length
+        if cap is not None:
+            rows = rows[:cap]
+        return rows
+
+
+class InMemoryCollection:
+    """Async in-memory collection enforcing unique indexes when mongod is absent."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self._docs: list[dict[str, Any]] = []
+        self._indexes: list[IndexModel] = []
+
+    async def create_indexes(self, indexes: list[IndexModel]) -> list[str]:
+        existing = {idx.document.get("name") for idx in self._indexes}
+        created: list[str] = []
+        for idx in indexes:
+            idx_name = str(idx.document.get("name") or len(self._indexes))
+            if idx_name not in existing:
+                self._indexes.append(idx)
+                existing.add(idx_name)
+            created.append(idx_name)
+        return created
+
+    def _check_unique(self, candidate: dict[str, Any], ignore_id: ObjectId | None = None) -> None:
+        for idx in self._indexes:
+            doc = idx.document
+            if not doc.get("unique"):
+                continue
+            partial = doc.get("partialFilterExpression")
+            if partial and not _matches(candidate, partial):
+                continue
+            key_fields = list(doc["key"].keys())
+            candidate_tuple = tuple(_get_nested(candidate, f) for f in key_fields)
+            for existing in self._docs:
+                if ignore_id is not None and existing["_id"] == ignore_id:
+                    continue
+                if partial and not _matches(existing, partial):
+                    continue
+                existing_tuple = tuple(_get_nested(existing, f) for f in key_fields)
+                if candidate_tuple == existing_tuple:
+                    raise DuplicateKeyError(f"Duplicate key on {self.name}.{doc.get('name')}")
+
+    async def insert_one(self, document: dict[str, Any]) -> _InsertOneResult:
+        stored = copy.deepcopy(document)
+        if "_id" not in stored:
+            stored["_id"] = ObjectId()
+        self._check_unique(stored)
+        self._docs.append(stored)
+        return _InsertOneResult(inserted_id=stored["_id"])
+
+    async def find_one(self, query: dict[str, Any]) -> dict[str, Any] | None:
+        for doc in self._docs:
+            if _matches(doc, query):
+                return copy.deepcopy(doc)
+        return None
+
+    def find(self, query: dict[str, Any]) -> _InMemoryCursor:
+        matched = [doc for doc in self._docs if _matches(doc, query)]
+        return _InMemoryCursor(matched)
+
+    async def update_one(self, query: dict[str, Any], update: dict[str, Any]) -> _UpdateResult:
+        for doc in self._docs:
+            if _matches(doc, query):
+                candidate = copy.deepcopy(doc)
+                if "$set" in update:
+                    for k, v in update["$set"].items():
+                        candidate[k] = copy.deepcopy(v)
+                self._check_unique(candidate, ignore_id=doc["_id"])
+                doc.clear()
+                doc.update(candidate)
+                return _UpdateResult(matched_count=1, modified_count=1)
+        return _UpdateResult(matched_count=0, modified_count=0)
+
+    async def delete_one(self, query: dict[str, Any]) -> _DeleteResult:
+        for i, doc in enumerate(self._docs):
+            if _matches(doc, query):
+                self._docs.pop(i)
+                return _DeleteResult(deleted_count=1)
+        return _DeleteResult(deleted_count=0)
+
+    async def count_documents(self, query: dict[str, Any]) -> int:
+        return sum(1 for doc in self._docs if _matches(doc, query))
+
+
+class InMemoryDatabase:
+    def __init__(self) -> None:
+        self._collections: dict[str, InMemoryCollection] = {}
+        self.fail_ping = False
+
+    def __getitem__(self, name: str) -> InMemoryCollection:
+        if name not in self._collections:
+            self._collections[name] = InMemoryCollection(name)
+        return self._collections[name]
+
+    async def command(self, name: str) -> dict[str, Any]:
+        if name == "ping":
+            if self.fail_ping:
+                raise ConnectionError("Simulated MongoDB ping failure")
+            return {"ok": 1}
+        raise ValueError(f"Unsupported command in test double: {name}")
+
+
+class InMemoryMongoManager(MongoManager):
+    def __init__(self, settings: Settings) -> None:
+        super().__init__(settings)
+        self._in_memory_db = InMemoryDatabase()
+
+    async def connect(self) -> None:
+        self._db = self._in_memory_db
+
+    async def close(self) -> None:
+        self._db = None
+
+    async def ping(self) -> bool:
+        if self._db is None:
+            return False
+        res = await self._db.command("ping")
+        return bool(res.get("ok") == 1)
+
+
+def make_test_settings(**overrides: Any) -> Settings:
+    defaults: dict[str, Any] = {
+        "app_env": "development",
+        "session_secret": "test-session-secret-minimum-32-chars-long",
+        "credentials_encryption_key": "bG9jYWwtZGV2LWZlcm5ldC1rZXktMzItYnl0ZXMtMDA=",
+        "allowed_origins": "http://localhost:3000,http://testserver",
+        "auth_rate_limit_max_attempts": 5,
+        "auth_rate_limit_window_seconds": 300,
+        "mongodb_uri": os.environ.get("TEST_MONGODB_URI", "mongodb://localhost:27017"),
+        "mongodb_db_name": os.environ.get("TEST_MONGODB_DB_NAME", "trading_journal_pytest"),
+    }
+    defaults.update(overrides)
+    return Settings(**defaults)
+
+
+@asynccontextmanager
+async def create_test_client(
+    **setting_overrides: Any,
+) -> AsyncIterator[tuple[AsyncClient, Any, Settings]]:
+    settings = make_test_settings(**setting_overrides)
+    use_real_mongo = bool(os.environ.get("TEST_MONGODB_URI"))
+
+    mongo_manager: MongoManager
+    if use_real_mongo:
+        # Isolate each test run with a unique suffix when running against a real MongoDB daemon.
+        db_name = f"tj_test_{ObjectId()}"
+        settings = make_test_settings(mongodb_db_name=db_name, **setting_overrides)
+        mongo_manager = MongoManager(settings)
+    else:
+        mongo_manager = InMemoryMongoManager(settings)
+
+    app = create_app(settings_override=settings, mongo_override=mongo_manager)
+
+    async with app.router.lifespan_context(app):
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+            yield client, mongo_manager, settings
+
+    if use_real_mongo and mongo_manager._client is not None:
+        await mongo_manager._client.drop_database(settings.mongodb_db_name)
+
+
+@pytest.fixture
+async def test_client_bundle() -> AsyncIterator[tuple[AsyncClient, Any, Settings]]:
+    async with create_test_client() as bundle:
+        yield bundle
+
+
+def sanitize_text(text: str) -> str:
+    return re.sub(r"\s+", " ", text).strip()

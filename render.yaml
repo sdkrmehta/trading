@@ -1,0 +1,56 @@
+# Render Blueprint for Trading Journal (Phase 0 Foundation)
+# Deploy separate Render environments (staging / production) using distinct
+# MongoDB Atlas databases, S3/R2 buckets, and secret environment variables.
+# Note: Background worker and cron jobs will be added in Phase 2 (Exness sync)
+# and Phase 4+ (async AI jobs).
+
+services:
+  - type: web
+    name: trading-journal-api
+    runtime: python
+    rootDir: apps/api
+    plan: starter
+    healthCheckPath: /api/v1/health
+    buildCommand: pip install uv && uv sync --frozen --no-dev
+    startCommand: uv run uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: LOG_LEVEL
+        value: INFO
+      - key: MONGODB_URI
+        sync: false
+      - key: MONGODB_DB_NAME
+        sync: false
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: CREDENTIALS_ENCRYPTION_KEY
+        sync: false
+      - key: ALLOWED_ORIGINS
+        sync: false
+      - key: S3_ENDPOINT_URL
+        sync: false
+      - key: S3_REGION
+        value: auto
+      - key: S3_BUCKET
+        sync: false
+      - key: S3_ACCESS_KEY_ID
+        sync: false
+      - key: S3_SECRET_ACCESS_KEY
+        sync: false
+
+  - type: web
+    name: trading-journal-web
+    runtime: node
+    rootDir: apps/web
+    plan: starter
+    buildCommand: npm ci && npm run build
+    startCommand: npm run start -- -p $PORT
+    envVars:
+      - key: NODE_ENV
+        value: production
+      # Server-only proxy target pointing to the FastAPI web service URL.
+      # Keeping requests same-origin through Next.js ensures HttpOnly cookies
+      # work cleanly even on *.onrender.com subdomains.
+      - key: API_BASE_URL
+        sync: false

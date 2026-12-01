@@ -1,0 +1,38 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg-canvas: 248 250 252;
+  --bg-surface: 255 255 255;
+  --bg-elevated: 241 245 249;
+  --border-subtle: 226 232 240;
+  --text-primary: 15 23 42;
+  --text-muted: 100 116 139;
+  --accent-primary: 13 148 136;
+  --semantic-gain: 22 163 74;
+  --semantic-loss: 220 38 38;
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.dark {
+  --bg-canvas: 11 15 23;
+  --bg-surface: 17 24 39;
+  --bg-elevated: 30 41 59;
+  --border-subtle: 51 65 85;
+  --text-primary: 241 245 249;
+  --text-muted: 148 163 184;
+  --accent-primary: 20 184 166;
+  --semantic-gain: 34 197 94;
+  --semantic-loss: 239 68 68;
+}
+
+html,
+body {
+  height: 100%;
+  background-color: rgb(var(--bg-canvas));
+  color: rgb(var(--text-primary));
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
