@@ -6,6 +6,7 @@ import React, { useCallback, useEffect, useState } from "react";
 import { ArrowLeft, Plus, Sparkles, Trash2, Upload, X } from "lucide-react";
 import { AppShell } from "@/components/AppShell";
 import { TradeAiPanel } from "@/components/TradeAiPanel";
+import { TradeReplayPanel } from "@/components/TradeReplayPanel";
 import {
   ApiError,
   addTradeComment,
@@ -523,6 +524,9 @@ function TradeDetailContent({ tradeId }: { tradeId: string }) {
         onSelectMediaId={setSelectedAiMediaId}
         onRefresh={loadAll}
       />
+
+      {/* Phase 7 Candle Replay & What-If Simulator */}
+      <TradeReplayPanel trade={trade} />
 
       {/* Post-Trade Review & Psychology */}
       <div className="grid gap-6 lg:grid-cols-3">

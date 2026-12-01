@@ -26,6 +26,7 @@ from app.api.routes import (
     journal,
     media,
     plans,
+    replay,
     rules,
     strategies,
     trades,
@@ -143,6 +144,9 @@ def create_app(
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+        response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+        if settings.app_env in ("staging", "production"):
+            response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
         if request.url.path.startswith("/api/v1/auth") or request.url.path.startswith(
             "/api/v1/audit-logs"
         ):
@@ -167,6 +171,7 @@ def create_app(
     app.include_router(ai.router, prefix="/api/v1")
     app.include_router(rules.router, prefix="/api/v1")
     app.include_router(fx.router, prefix="/api/v1")
+    app.include_router(replay.router, prefix="/api/v1")
     return app
 
 

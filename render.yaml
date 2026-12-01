@@ -1,8 +1,6 @@
-# Render Blueprint for Trading Journal (Phase 0 Foundation)
+# Render Blueprint for Trading Journal (Phase 7 Production Release)
 # Deploy separate Render environments (staging / production) using distinct
-# MongoDB Atlas databases, S3/R2 buckets, and secret environment variables.
-# Note: Background worker and cron jobs will be added in Phase 2 (Exness sync)
-# and Phase 4+ (async AI jobs).
+# MongoDB Atlas databases, Cloudflare R2 / AWS S3 buckets, and secret environment variables.
 
 services:
   - type: web
@@ -18,10 +16,12 @@ services:
         value: production
       - key: LOG_LEVEL
         value: INFO
+      - key: ALLOW_OPEN_REGISTRATION
+        value: "false"
       - key: MONGODB_URI
         sync: false
       - key: MONGODB_DB_NAME
-        sync: false
+        value: trading_journal_prod
       - key: SESSION_SECRET
         generateValue: true
       - key: CREDENTIALS_ENCRYPTION_KEY
@@ -44,6 +44,28 @@ services:
         sync: false
       - key: EXNESS_ACCESS_POINT_URL
         value: https://api.exness-api.com
+      - key: AI_DEFAULT_PROVIDER
+        value: gemini
+      - key: AI_DEFAULT_MODEL
+        value: gemini-3.8-flash
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: OPENROUTER_API_KEY
+        sync: false
+      - key: AI_DAILY_COST_CAP_USD
+        value: "2.00"
+      - key: AI_MONTHLY_COST_CAP_USD
+        value: "25.00"
+      - key: BOOTSTRAP_OWNER_EMAIL
+        sync: false
+      - key: BOOTSTRAP_OWNER_PASSWORD
+        sync: false
+      - key: BOOTSTRAP_OWNER_TIMEZONE
+        value: UTC
+      - key: BOOTSTRAP_OWNER_BASE_CURRENCY
+        value: USD
 
   - type: web
     name: trading-journal-web
@@ -60,3 +82,44 @@ services:
       # work cleanly even on *.onrender.com subdomains.
       - key: API_BASE_URL
         sync: false
+
+  # Scheduled maintenance job (FX sync + incremental Exness sync + encrypted backup to R2/S3)
+  # Remove this block if deploying without Render Cron Jobs and trigger sync/backup from the UI.
+  - type: cron
+    name: trading-journal-cron
+    runtime: python
+    rootDir: apps/api
+    schedule: "0 2 * * *"
+    buildCommand: pip install uv && uv sync --frozen --no-dev
+    startCommand: uv run python -m app.worker --once
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: LOG_LEVEL
+        value: INFO
+      - key: MONGODB_URI
+        sync: false
+      - key: MONGODB_DB_NAME
+        value: trading_journal_prod
+      - key: SESSION_SECRET
+        sync: false
+      - key: CREDENTIALS_ENCRYPTION_KEY
+        sync: false
+      - key: ALLOWED_ORIGINS
+        sync: false
+      - key: S3_ENDPOINT_URL
+        sync: false
+      - key: S3_REGION
+        value: auto
+      - key: S3_BUCKET
+        sync: false
+      - key: S3_ACCESS_KEY_ID
+        sync: false
+      - key: S3_SECRET_ACCESS_KEY
+        sync: false
+      - key: EXNESS_API_KEY
+        sync: false
+      - key: EXNESS_PRIVATE_KEY
+        sync: false
+      - key: EXNESS_ACCESS_POINT_URL
+        value: https://api.exness-api.com

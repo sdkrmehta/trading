@@ -13,7 +13,11 @@ import type {
   AssetClass,
   AuditLogList,
   AuthStatus,
+  BackupVerificationResult,
   CalendarMonthResponse,
+  CandleImportResponse,
+  CandleSource,
+  CandleTimeframe,
   CashMovement,
   CashMovementType,
   ChecklistItemDef,
@@ -41,6 +45,7 @@ import type {
   ProfitCalcMode,
   PsychologyReport,
   ReadinessStatus,
+  ReplaySimulationResponse,
   RiskExecutionAnalyticsResponse,
   ScreenshotStage,
   StatementExpectedTotals,
@@ -1027,4 +1032,68 @@ export function buildReportExportUrl(
 ): string {
   const qs = buildAnalyticsQuery(filters);
   return `/api/v1/exports/report.${format}${qs}`;
+}
+
+export const EXPORT_BACKUP_ENC_URL = "/api/v1/exports/backup.enc";
+
+export function verifyEncryptedBackup(file: File): Promise<BackupVerificationResult> {
+  const form = new FormData();
+  form.append("file", file);
+  return requestJson<BackupVerificationResult>("/exports/backup/verify", {
+    method: "POST",
+    body: form,
+  });
+}
+
+export function importCandlesCsv(payload: {
+  file: File;
+  symbol: string;
+  timeframe: CandleTimeframe;
+  source?: CandleSource;
+  license_note?: string;
+  timezone_name?: string;
+}): Promise<CandleImportResponse> {
+  const form = new FormData();
+  form.append("file", payload.file);
+  form.append("symbol", payload.symbol);
+  form.append("timeframe", payload.timeframe);
+  form.append("source", payload.source ?? "csv_import");
+  form.append(
+    "license_note",
+    payload.license_note ?? "User-imported OHLC CSV (personal historical data)"
+  );
+  form.append("timezone_name", payload.timezone_name ?? "UTC");
+  return requestJson<CandleImportResponse>("/replay/candles/import", {
+    method: "POST",
+    body: form,
+  });
+}
+
+export function fetchExnessCandlesForTrade(
+  tradeId: string,
+  timeframe: CandleTimeframe = "15m"
+): Promise<CandleImportResponse> {
+  const sp = new URLSearchParams({ timeframe });
+  return requestJson<CandleImportResponse>(
+    `/replay/trades/${tradeId}/exness-candles?${sp.toString()}`,
+    { method: "POST" }
+  );
+}
+
+export function simulateTradeReplay(
+  tradeId: string,
+  payload: {
+    timeframe: CandleTimeframe;
+    hypothetical_stop_price?: string | null;
+    hypothetical_target_price?: string | null;
+    trailing_stop_points?: string | null;
+    slippage_points?: string;
+    simulated_commission?: string | null;
+    conservative_stop_first?: boolean;
+  }
+): Promise<ReplaySimulationResponse> {
+  return requestJson<ReplaySimulationResponse>(`/replay/trades/${tradeId}/simulate`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
 }

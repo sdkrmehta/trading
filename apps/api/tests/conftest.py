@@ -85,6 +85,11 @@ def _match_operator(actual_vals: list[Any], expr: dict[str, Any]) -> bool:
 
 def _matches(doc: dict[str, Any], query: dict[str, Any]) -> bool:
     for key, expected in query.items():
+        if key == "$or":
+            branches = expected if isinstance(expected, list) else []
+            if not any(_matches(doc, branch) for branch in branches):
+                return False
+            continue
         actual_vals = _extract_values(doc, key.split("."))
         if isinstance(expected, dict) and any(k.startswith("$") for k in expected):
             if not _match_operator(actual_vals, expected):
@@ -186,18 +191,51 @@ class InMemoryCollection:
         matched = [doc for doc in self._docs if _matches(doc, query)]
         return _InMemoryCursor(matched)
 
+    def _apply_update(self, candidate: dict[str, Any], update: dict[str, Any]) -> None:
+        if "$set" in update:
+            for k, v in update["$set"].items():
+                candidate[k] = copy.deepcopy(v)
+        if "$inc" in update:
+            for k, v in update["$inc"].items():
+                candidate[k] = candidate.get(k, 0) + v
+
     async def update_one(self, query: dict[str, Any], update: dict[str, Any]) -> _UpdateResult:
         for doc in self._docs:
             if _matches(doc, query):
                 candidate = copy.deepcopy(doc)
-                if "$set" in update:
-                    for k, v in update["$set"].items():
-                        candidate[k] = copy.deepcopy(v)
+                self._apply_update(candidate, update)
                 self._check_unique(candidate, ignore_id=doc["_id"])
                 doc.clear()
                 doc.update(candidate)
                 return _UpdateResult(matched_count=1, modified_count=1)
         return _UpdateResult(matched_count=0, modified_count=0)
+
+    async def find_one_and_update(
+        self,
+        query: dict[str, Any],
+        update: dict[str, Any],
+        *,
+        sort: list[tuple[str, int]] | None = None,
+        return_document: Any = False,
+    ) -> dict[str, Any] | None:
+        matched = [doc for doc in self._docs if _matches(doc, query)]
+        if not matched:
+            return None
+        if sort:
+            sort_key, sort_dir = sort[0]
+            matched.sort(
+                key=lambda d: _get_nested(d, sort_key) or "",
+                reverse=(sort_dir == DESCENDING or sort_dir < 0),
+            )
+        target = matched[0]
+        before = copy.deepcopy(target)
+        candidate = copy.deepcopy(target)
+        self._apply_update(candidate, update)
+        self._check_unique(candidate, ignore_id=target["_id"])
+        target.clear()
+        target.update(candidate)
+        after_flag = bool(getattr(return_document, "value", return_document))
+        return copy.deepcopy(target) if after_flag else before
 
     async def delete_one(self, query: dict[str, Any]) -> _DeleteResult:
         for i, doc in enumerate(self._docs):
@@ -266,6 +304,8 @@ async def create_test_client(
     *,
     ai_gateway_override: Any = None,
     fx_transport_override: Any = None,
+    exness_transport_factory: Any = None,
+    base_url: str = "http://testserver",
     **setting_overrides: Any,
 ) -> AsyncIterator[tuple[AsyncClient, Any, Settings]]:
     settings = make_test_settings(**setting_overrides)
@@ -287,10 +327,12 @@ async def create_test_client(
         ai_gateway_override=ai_gateway_override,
         fx_transport_override=fx_transport_override,
     )
+    if exness_transport_factory is not None:
+        app.state.exness_transport_factory = exness_transport_factory
 
     async with app.router.lifespan_context(app):
         transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        async with AsyncClient(transport=transport, base_url=base_url) as client:
             yield client, mongo_manager, settings
 
     if use_real_mongo and mongo_manager._client is not None:

@@ -116,7 +116,7 @@ export function AppShell({ children }: AppShellProps) {
         <div className="flex h-14 items-center justify-between border-b border-border px-4">
           <div>
             <div className="text-sm font-semibold tracking-tight">Trading Journal</div>
-            <div className="font-mono text-[11px] text-muted">PHASE 6 MULTI-ASSET</div>
+            <div className="font-mono text-[11px] text-muted">PHASE 7 RELEASE READY</div>
           </div>
         </div>
 

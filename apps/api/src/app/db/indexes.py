@@ -243,7 +243,33 @@ COLLECTION_INDEXES: dict[str, list[IndexModel]] = {
     ],
     "background_jobs": [
         IndexModel([("status", ASCENDING), ("run_after", ASCENDING)], name="idx_jobs_poll"),
+        IndexModel(
+            [("status", ASCENDING), ("lease_expires_at", ASCENDING), ("run_after", ASCENDING)],
+            name="idx_jobs_lease",
+        ),
         IndexModel([("user_id", ASCENDING), ("created_at", DESCENDING)], name="idx_jobs_user"),
+    ],
+    "market_candles": [
+        IndexModel(
+            [
+                ("user_id", ASCENDING),
+                ("symbol", ASCENDING),
+                ("timeframe", ASCENDING),
+                ("source", ASCENDING),
+                ("timestamp", ASCENDING),
+            ],
+            unique=True,
+            name="uq_market_candles_series",
+        ),
+        IndexModel(
+            [
+                ("user_id", ASCENDING),
+                ("symbol", ASCENDING),
+                ("timeframe", ASCENDING),
+                ("timestamp", ASCENDING),
+            ],
+            name="idx_market_candles_lookup",
+        ),
     ],
 }
 

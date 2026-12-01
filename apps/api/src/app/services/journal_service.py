@@ -492,18 +492,28 @@ async def export_full_user_backup_json(db: Any, *, user_id: ObjectId) -> str:
         "trade_plans",
         "executions",
         "positions_roundtrips",
+        "strategy_groups",
         "journal_entries",
+        "goals_rules",
         "tag_definitions",
         "media_assets",
         "cash_movements",
+        "ai_reviews",
+        "market_candles",
     )
     payload: dict[str, Any] = {
-        "export_version": "1.0",
+        "export_version": "1.1",
         "exported_at_utc": datetime.now(UTC).isoformat(),
         "user_id": str(user_id),
     }
     for name in collections:
         rows = await db[name].find({"user_id": user_id}).to_list(length=50000)
+        if name == "broker_accounts":
+            for row in rows:
+                if row.get("encrypted_api_key"):
+                    row["encrypted_api_key"] = "***REDACTED***"
+                if row.get("encrypted_private_key"):
+                    row["encrypted_private_key"] = "***REDACTED***"
         payload[name] = _json_safe(rows)
 
     custom_instruments = await db["instruments"].find(

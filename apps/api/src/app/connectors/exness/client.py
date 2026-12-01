@@ -213,3 +213,24 @@ class ExnessReadOnlyClient:
         return await self._signed_get(
             f"/v1/accounts/{external_account_id}/trading-snapshot"
         )
+
+    async def get_candle_history(
+        self,
+        *,
+        symbol: str,
+        timeframe: str,
+        from_time: datetime,
+        to_time: datetime,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        """Read-only candle history for Exness-supported symbols (excludes stocks/indices)."""
+        capped_limit = min(500, max(1, limit))
+        params: dict[str, str | int] = {
+            "symbol": symbol,
+            "timeframe": timeframe,
+            "from": from_time.isoformat(),
+            "to": to_time.isoformat(),
+            "limit": capped_limit,
+        }
+        data = await self._signed_get("/v1/market-data/candles", params=params)
+        return list(data.get("candles") or data.get("bars") or data.get("items") or [])

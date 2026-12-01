@@ -973,3 +973,75 @@ export interface StrategyGroup {
   created_at: string;
   updated_at: string;
 }
+
+export type CandleSource = "csv_import" | "manual" | "exness_candles" | "other";
+export type CandleTimeframe = "1m" | "5m" | "15m" | "1h" | "4h" | "1d";
+
+export interface CandleImportResponse {
+  symbol: string;
+  timeframe: CandleTimeframe;
+  source: CandleSource;
+  license_note: string;
+  inserted_count: number;
+  updated_count: number;
+}
+
+export interface ReplayFillMarker {
+  execution_id: string;
+  event_time: string;
+  side: string;
+  deal_entry_type: string;
+  qty: string;
+  price: string;
+  commission: string;
+}
+
+export interface ReplayBarPoint {
+  index: number;
+  timestamp: string;
+  open: string;
+  high: string;
+  low: string;
+  close: string;
+  volume: string;
+  running_pnl: string;
+  running_r: string | null;
+  triggered_event: "none" | "stop" | "target" | "trailing_stop" | "end_of_window";
+}
+
+export interface WhatIfComparison {
+  actual_net_pnl: string;
+  actual_r_multiple: string | null;
+  simulated_exit_time: string | null;
+  simulated_exit_price: string | null;
+  simulated_exit_reason: "stop" | "target" | "trailing_stop" | "end_of_window" | "no_bars";
+  simulated_gross_pnl: string;
+  simulated_fees: string;
+  simulated_net_pnl: string;
+  simulated_r_multiple: string | null;
+  delta_net_pnl: string;
+  bar_conflict_count: number;
+}
+
+export interface ReplaySimulationResponse {
+  trade_id: string;
+  symbol: string;
+  direction: "long" | "short";
+  timeframe: CandleTimeframe;
+  candles: ReplayBarPoint[];
+  fill_markers: ReplayFillMarker[];
+  comparison: WhatIfComparison;
+  data_provenance: string[];
+  license_notices: string[];
+  assumptions: Record<string, string>;
+  limitations: string[];
+}
+
+export interface BackupVerificationResult {
+  valid: boolean;
+  export_version: string;
+  user_id: string;
+  exported_at_utc: string;
+  sha256_plaintext: string;
+  collection_counts: Record<string, number>;
+}

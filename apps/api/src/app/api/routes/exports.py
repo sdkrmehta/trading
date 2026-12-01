@@ -3,9 +3,16 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query, Response
+from fastapi import APIRouter, Depends, File, Query, Response, UploadFile
 
-from app.api.deps import AuthenticatedPrincipal, get_current_principal, get_db
+from app.api.deps import AuthenticatedPrincipal, get_app_settings, get_current_principal, get_db
+from app.core.config import Settings
+from app.services.account_service import DomainError
+from app.services.backup_service import (
+    BackupVerificationResult,
+    create_encrypted_user_backup,
+    decrypt_and_verify_backup,
+)
 from app.services.journal_service import export_full_user_backup_json, export_trades_csv
 from app.services.report_service import generate_performance_report
 
@@ -36,6 +43,45 @@ async def download_backup_json(
         media_type="application/json; charset=utf-8",
         headers={"Content-Disposition": 'attachment; filename="trading-journal-backup.json"'},
     )
+
+
+@router.get("/backup.enc")
+async def download_encrypted_backup(
+    principal: AuthenticatedPrincipal = Depends(get_current_principal),
+    settings: Settings = Depends(get_app_settings),
+    db: Any = Depends(get_db),
+) -> Response:
+    encrypted_bytes, sha256_hex = await create_encrypted_user_backup(
+        db,
+        user_id=principal.user_id,
+        fernet_key=settings.credentials_encryption_key.get_secret_value(),
+    )
+    return Response(
+        content=encrypted_bytes,
+        media_type="application/octet-stream",
+        headers={
+            "Content-Disposition": 'attachment; filename="trading-journal-backup.json.gz.enc"',
+            "X-Backup-SHA256": sha256_hex,
+        },
+    )
+
+
+@router.post("/backup/verify", response_model=BackupVerificationResult)
+async def verify_backup_archive(
+    file: UploadFile = File(...),
+    principal: AuthenticatedPrincipal = Depends(get_current_principal),
+    settings: Settings = Depends(get_app_settings),
+) -> BackupVerificationResult:
+    raw = await file.read()
+    if len(raw) > 50 * 1024 * 1024:
+        raise DomainError("Backup archive exceeds 50 MB limit", status_code=413)
+    _parsed, verification = decrypt_and_verify_backup(
+        raw,
+        fernet_key=settings.credentials_encryption_key.get_secret_value(),
+    )
+    if verification.user_id != str(principal.user_id):
+        raise DomainError("Encrypted backup belongs to a different user", status_code=403)
+    return verification
 
 
 @router.get("/report.pdf")

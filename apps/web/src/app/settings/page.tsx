@@ -5,6 +5,7 @@ import { AppShell } from "@/components/AppShell";
 import { useTheme } from "@/components/ThemeProvider";
 import {
   ApiError,
+  EXPORT_BACKUP_ENC_URL,
   getAiSettings,
   getAuditLogs,
   getReadiness,
@@ -14,11 +15,13 @@ import {
   updateAiSettings,
   updateMe,
   upsertFxRate,
+  verifyEncryptedBackup,
 } from "@/lib/api";
 import type {
   AiProviderName,
   AiSettings,
   AuditLogItem,
+  BackupVerificationResult,
   FxRate,
   ReadinessStatus,
   ThemeMode,
@@ -66,6 +69,11 @@ function SettingsContent({
   const [fxBusy, setFxBusy] = useState(false);
   const [fxMessage, setFxMessage] = useState<string | null>(null);
   const [fxError, setFxError] = useState<string | null>(null);
+
+  // Phase 7 Encrypted Backup Verification
+  const [backupVerifyResult, setBackupVerifyResult] = useState<BackupVerificationResult | null>(null);
+  const [backupVerifyError, setBackupVerifyError] = useState<string | null>(null);
+  const [backupVerifying, setBackupVerifying] = useState(false);
 
   const loadDiagnostics = async () => {
     try {
@@ -130,6 +138,23 @@ function SettingsContent({
       setFxError(err instanceof ApiError ? err.message : "Failed to sync FX rates");
     } finally {
       setFxBusy(false);
+    }
+  };
+
+  const handleVerifyBackupFile = async (file: File | undefined) => {
+    if (!file) return;
+    setBackupVerifying(true);
+    setBackupVerifyError(null);
+    setBackupVerifyResult(null);
+    try {
+      const res = await verifyEncryptedBackup(file);
+      setBackupVerifyResult(res);
+    } catch (err) {
+      setBackupVerifyError(
+        err instanceof ApiError ? err.message : "Failed to decrypt or verify backup"
+      );
+    } finally {
+      setBackupVerifying(false);
     }
   };
 
@@ -611,6 +636,48 @@ function SettingsContent({
             </tbody>
           </table>
         </div>
+      </section>
+
+      <section className="space-y-3 rounded-lg border border-border bg-surface p-5">
+        <div className="flex flex-col justify-between gap-2 border-b border-border pb-3 sm:flex-row sm:items-center">
+          <div>
+            <h2 className="text-sm font-semibold">Encrypted Backups &amp; Restore Readiness</h2>
+            <p className="text-xs text-muted">
+              Download Fernet-encrypted gzip archives using CREDENTIALS_ENCRYPTION_KEY and test restore integrity.
+            </p>
+          </div>
+          <a
+            href={EXPORT_BACKUP_ENC_URL}
+            download="trading-journal-backup.json.gz.enc"
+            className="rounded bg-accent px-3 py-1.5 text-xs font-medium text-white hover:opacity-90"
+          >
+            Download Encrypted Backup (.enc)
+          </a>
+        </div>
+        <div className="flex flex-wrap items-center gap-3 text-xs">
+          <label className="inline-flex cursor-pointer items-center gap-2 rounded border border-border bg-canvas px-3 py-1.5 font-medium text-ink hover:bg-elevated">
+            <span>{backupVerifying ? "Verifying..." : "Verify .enc Archive Restore"}</span>
+            <input
+              type="file"
+              accept=".enc,application/octet-stream"
+              className="hidden"
+              onChange={(e) => void handleVerifyBackupFile(e.target.files?.[0])}
+            />
+          </label>
+        </div>
+        {backupVerifyError && (
+          <div role="alert" className="rounded border border-loss/40 bg-loss/10 px-3 py-2 text-xs text-loss">
+            {backupVerifyError}
+          </div>
+        )}
+        {backupVerifyResult && (
+          <div className="rounded border border-gain/40 bg-gain/10 px-3 py-2 font-mono text-xs text-gain">
+            VERIFIED v{backupVerifyResult.export_version} &middot; SHA256:{" "}
+            {backupVerifyResult.sha256_plaintext.slice(0, 16)}... &middot; Trades:{" "}
+            {backupVerifyResult.collection_counts.positions_roundtrips ?? 0} &middot; Candles:{" "}
+            {backupVerifyResult.collection_counts.market_candles ?? 0}
+          </div>
+        )}
       </section>
 
       <section className="rounded-lg border border-border bg-surface">
