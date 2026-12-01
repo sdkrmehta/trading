@@ -18,6 +18,7 @@ import type {
   CashMovementType,
   ChecklistItemDef,
   ChecklistResponseItem,
+  CoachingLoopSummary,
   CostBasisMethod,
   DataQualityDashboard,
   DecimalFormat,
@@ -51,6 +52,7 @@ import type {
   TradeRoundTrip,
   TradeTagItem,
   TradingAccount,
+  TradingRuleSet,
   UserPreferences,
   UserProfile,
 } from "./types";
@@ -879,5 +881,74 @@ export function askAiCoach(payload: {
   return requestJson<AiReview>("/ai/qa", {
     method: "POST",
     body: JSON.stringify(payload),
+  });
+}
+
+// --- Phase 5 Rules, Habits & Coaching Loop ---
+export function listRules(accountId?: string): Promise<TradingRuleSet[]> {
+  const qs = accountId ? `?account_id=${encodeURIComponent(accountId)}` : "";
+  return requestJson<TradingRuleSet[]>(`/rules${qs}`, { cache: "no-store" });
+}
+
+export function createRuleSet(payload: {
+  name: string;
+  account_id?: string | null;
+  effective_from?: string | null;
+  close_previous?: boolean;
+  max_daily_loss?: string | null;
+  max_trades_per_day?: number | null;
+  max_consecutive_losses_per_day?: number | null;
+  max_risk_per_trade?: string | null;
+  require_stop_loss?: boolean;
+  require_initial_risk?: boolean;
+  require_playbook?: boolean;
+  require_pre_trade_checklist?: boolean;
+  require_post_trade_review?: boolean;
+  require_daily_journal?: boolean;
+  weekly_pnl_target?: string | null;
+  weekly_min_adherence_pct?: string;
+  is_active?: boolean;
+}): Promise<TradingRuleSet> {
+  return requestJson<TradingRuleSet>("/rules", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateRuleSet(
+  ruleId: string,
+  payload: {
+    name?: string;
+    is_active?: boolean;
+    max_daily_loss?: string | null;
+    max_trades_per_day?: number | null;
+  }
+): Promise<TradingRuleSet> {
+  return requestJson<TradingRuleSet>(`/rules/${ruleId}`, {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteRuleSet(ruleId: string): Promise<void> {
+  return requestJson<void>(`/rules/${ruleId}`, { method: "DELETE" });
+}
+
+export function evaluateCoachingLoop(params?: {
+  days?: number;
+  date_from?: string;
+  date_to?: string;
+  account_id?: string;
+  timezone?: string;
+}): Promise<CoachingLoopSummary> {
+  const sp = new URLSearchParams();
+  if (params?.days) sp.set("days", String(params.days));
+  if (params?.date_from) sp.set("date_from", params.date_from);
+  if (params?.date_to) sp.set("date_to", params.date_to);
+  if (params?.account_id) sp.set("account_id", params.account_id);
+  if (params?.timezone) sp.set("timezone", params.timezone);
+  const qs = sp.toString();
+  return requestJson<CoachingLoopSummary>(`/rules/evaluate${qs ? `?${qs}` : ""}`, {
+    cache: "no-store",
   });
 }

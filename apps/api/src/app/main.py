@@ -24,6 +24,7 @@ from app.api.routes import (
     journal,
     media,
     plans,
+    rules,
     strategies,
     trades,
 )
@@ -160,6 +161,7 @@ def create_app(
     app.include_router(exness.router, prefix="/api/v1")
     app.include_router(analytics.router, prefix="/api/v1")
     app.include_router(ai.router, prefix="/api/v1")
+    app.include_router(rules.router, prefix="/api/v1")
     return app
 
 

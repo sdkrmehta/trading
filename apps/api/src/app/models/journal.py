@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from decimal import Decimal
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -73,6 +74,12 @@ class CalendarDaySummary(BaseModel):
     daily_r: DecimalStr | None = None
     screenshot_count: int
     rule_violation_count: int
+    critical_breach_count: int = 0
+    adherence_score_pct: DecimalStr = Decimal("100")
+    breach_codes: list[str] = Field(default_factory=list)
+    breach_messages: list[str] = Field(default_factory=list)
+    pre_market_done: bool = False
+    post_market_done: bool = False
     has_journal_entry: bool
     trade_ids: list[str]
 

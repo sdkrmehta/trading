@@ -60,8 +60,11 @@ function JournalContent({ user }: { user: UserProfile }) {
   const [lessons, setLessons] = useState("");
   const [tomorrowsFocus, setTomorrowsFocus] = useState("");
   const [violationsRaw, setViolationsRaw] = useState("");
+  const [preMarketDone, setPreMarketDone] = useState(false);
+  const [postMarketDone, setPostMarketDone] = useState(false);
   const [journalList, setJournalList] = useState<JournalEntry[]>([]);
   const [journalSavedMsg, setJournalSavedMsg] = useState<string | null>(null);
+  const [selectedCalDay, setSelectedCalDay] = useState<string | null>(null);
 
   const loadBase = useCallback(async () => {
     const [accts, insts, strats] = await Promise.all([
@@ -110,6 +113,8 @@ function JournalContent({ user }: { user: UserProfile }) {
       setLessons(match.lessons);
       setTomorrowsFocus(match.tomorrows_focus);
       setViolationsRaw(match.rule_violations.join(", "));
+      setPreMarketDone(match.pre_market_checklist_done);
+      setPostMarketDone(match.post_market_review_done);
     } else {
       setPreparation("");
       setWatchlistNotes("");
@@ -119,6 +124,8 @@ function JournalContent({ user }: { user: UserProfile }) {
       setLessons("");
       setTomorrowsFocus("");
       setViolationsRaw("");
+      setPreMarketDone(false);
+      setPostMarketDone(false);
     }
   }, [journalDate, journalSession]);
 
@@ -152,6 +159,8 @@ function JournalContent({ user }: { user: UserProfile }) {
       daily_review: dailyReview,
       lessons,
       tomorrows_focus: tomorrowsFocus,
+      pre_market_checklist_done: preMarketDone,
+      post_market_review_done: postMarketDone,
       rule_violations: violationsRaw
         .split(",")
         .map((s) => s.trim())
@@ -400,10 +409,16 @@ function JournalContent({ user }: { user: UserProfile }) {
                   key={iso}
                   type="button"
                   onClick={() => {
+                    setSelectedCalDay(iso);
+                    setJournalDate(iso);
+                  }}
+                  onDoubleClick={() => {
                     setJournalDate(iso);
                     setTab("daily");
                   }}
-                  className={`flex h-24 flex-col justify-between rounded border p-2 text-left transition-colors hover:border-accent ${
+                  className={`flex h-28 flex-col justify-between rounded border p-2 text-left transition-colors hover:border-accent ${
+                    selectedCalDay === iso ? "ring-1 ring-accent " : ""
+                  }${
                     summary && summary.trade_count > 0
                       ? netNum > 0
                         ? "border-gain/40 bg-gain/10"
@@ -413,11 +428,24 @@ function JournalContent({ user }: { user: UserProfile }) {
                       : "border-border bg-surface"
                   }`}
                 >
-                  <div className="flex items-center justify-between font-mono text-[11px] text-muted">
+                  <div className="flex items-center justify-between gap-1 font-mono text-[11px] text-muted">
                     <span>{dayNum}</span>
-                    {summary?.has_journal_entry && (
-                      <span className="rounded bg-elevated px-1 text-[9px] text-accent">NOTE</span>
-                    )}
+                    <div className="flex items-center gap-1">
+                      {summary && summary.rule_violation_count > 0 && (
+                        <span
+                          className={`rounded px-1 text-[9px] font-semibold ${
+                            (summary.critical_breach_count ?? 0) > 0
+                              ? "bg-loss/20 text-loss"
+                              : "bg-amber-500/20 text-amber-300"
+                          }`}
+                        >
+                          BR {summary.rule_violation_count}
+                        </span>
+                      )}
+                      {summary?.has_journal_entry && (
+                        <span className="rounded bg-elevated px-1 text-[9px] text-accent">NOTE</span>
+                      )}
+                    </div>
                   </div>
                   {summary && summary.trade_count > 0 ? (
                     <div className="space-y-0.5 font-mono">
@@ -433,6 +461,13 @@ function JournalContent({ user }: { user: UserProfile }) {
                         {summary.trade_count}T ({summary.win_count}W/{summary.loss_count}L)
                         {summary.daily_r ? ` · ${summary.daily_r}R` : ""}
                       </div>
+                      <div className="flex items-center justify-between text-[9px] text-muted">
+                        <span>{summary.adherence_score_pct ?? "100"}% rule</span>
+                        <span>
+                          {summary.pre_market_done ? "PRE✓ " : ""}
+                          {summary.post_market_done ? "POST✓" : ""}
+                        </span>
+                      </div>
                     </div>
                   ) : (
                     <div className="text-[10px] text-muted/60">—</div>
@@ -441,6 +476,36 @@ function JournalContent({ user }: { user: UserProfile }) {
               );
             })}
           </div>
+
+          {selectedCalDay && calByDate.get(selectedCalDay) && (
+            <div className="rounded-lg border border-border bg-surface p-4 text-xs">
+              <div className="flex items-center justify-between">
+                <span className="font-mono font-semibold text-ink">
+                  {selectedCalDay} &middot; Adherence{" "}
+                  {calByDate.get(selectedCalDay)?.adherence_score_pct ?? "100"}%
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setJournalDate(selectedCalDay);
+                    setTab("daily");
+                  }}
+                  className="text-accent hover:underline"
+                >
+                  Open Daily Journal &rarr;
+                </button>
+              </div>
+              {(calByDate.get(selectedCalDay)?.breach_messages?.length ?? 0) > 0 ? (
+                <ul className="mt-2 list-disc space-y-1 pl-4 text-loss">
+                  {calByDate.get(selectedCalDay)?.breach_messages?.map((msg, i) => (
+                    <li key={i}>{msg}</li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="mt-1 text-muted">No rule violations detected on this day.</p>
+              )}
+            </div>
+          )}
         </div>
       )}
 
@@ -565,6 +630,25 @@ function JournalContent({ user }: { user: UserProfile }) {
                   className="mt-1 w-full rounded border border-border bg-canvas px-2.5 py-1.5 text-xs"
                 />
               </div>
+            </div>
+
+            <div className="flex flex-wrap gap-4 text-xs">
+              <label className="flex items-center gap-1.5">
+                <input
+                  type="checkbox"
+                  checked={preMarketDone}
+                  onChange={(e) => setPreMarketDone(e.target.checked)}
+                />
+                Pre-Market Prep Checklist Completed
+              </label>
+              <label className="flex items-center gap-1.5">
+                <input
+                  type="checkbox"
+                  checked={postMarketDone}
+                  onChange={(e) => setPostMarketDone(e.target.checked)}
+                />
+                Post-Market Review Completed
+              </label>
             </div>
 
             <button

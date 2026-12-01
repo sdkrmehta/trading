@@ -3,6 +3,7 @@
 import Link from "next/link";
 import React, { useCallback, useEffect, useState } from "react";
 import { AppShell } from "@/components/AppShell";
+import { RulesCoachingPanel } from "@/components/RulesCoachingPanel";
 import {
   ApiError,
   convertPlanToTrade,
@@ -24,7 +25,16 @@ import type {
 } from "@/lib/types";
 
 function PlanContent() {
-  const [tab, setTab] = useState<"plans" | "playbooks">("plans");
+  const [tab, setTab] = useState<"plans" | "playbooks" | "rules">("plans");
+
+  useEffect(() => {
+    if (typeof window !== "undefined") {
+      const param = new URLSearchParams(window.location.search).get("tab");
+      if (param === "rules" || param === "playbooks" || param === "plans") {
+        setTab(param);
+      }
+    }
+  }, []);
   const [accounts, setAccounts] = useState<TradingAccount[]>([]);
   const [instruments, setInstruments] = useState<Instrument[]>([]);
   const [strategies, setStrategies] = useState<StrategyPlaybook[]>([]);
@@ -194,6 +204,15 @@ function PlanContent() {
         >
           Strategy Playbooks ({strategies.length})
         </button>
+        <button
+          type="button"
+          onClick={() => setTab("rules")}
+          className={`rounded-md px-3 py-1.5 text-xs font-medium ${
+            tab === "rules" ? "bg-elevated text-ink" : "text-muted hover:text-ink"
+          }`}
+        >
+          Rules &amp; Coaching Loop
+        </button>
       </div>
 
       {error && (
@@ -202,7 +221,7 @@ function PlanContent() {
         </div>
       )}
 
-      {tab === "plans" ? (
+      {tab === "plans" && (
         <div className="grid gap-6 lg:grid-cols-3">
           <form
             onSubmit={(e) => void handleCreatePlan(e)}
@@ -371,7 +390,9 @@ function PlanContent() {
             )}
           </div>
         </div>
-      ) : (
+      )}
+
+      {tab === "playbooks" && (
         <div className="grid gap-6 lg:grid-cols-3">
           <form
             onSubmit={(e) => void handleCreateStrategy(e)}
@@ -455,6 +476,8 @@ function PlanContent() {
           </div>
         </div>
       )}
+
+      {tab === "rules" && <RulesCoachingPanel accounts={accounts} />}
 
       {convertingPlan && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">

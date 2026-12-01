@@ -365,6 +365,12 @@ export interface CalendarDaySummary {
   daily_r: string | null;
   screenshot_count: number;
   rule_violation_count: number;
+  critical_breach_count?: number;
+  adherence_score_pct?: string;
+  breach_codes?: string[];
+  breach_messages?: string[];
+  pre_market_done?: boolean;
+  post_market_done?: boolean;
   has_journal_entry: boolean;
   trade_ids: string[];
 }
@@ -822,4 +828,90 @@ export interface AiConnectionTestResponse {
   latency_ms: number;
   message: string;
   token_usage: TokenUsageMetrics;
+}
+
+// --- Phase 5 Rules, Habits & Coaching Loop ---
+export interface TradingRuleSet {
+  id: string;
+  user_id: string;
+  account_id: string | null;
+  name: string;
+  effective_from: string;
+  effective_to: string | null;
+  max_daily_loss: string | null;
+  max_trades_per_day: number | null;
+  max_consecutive_losses_per_day: number | null;
+  max_risk_per_trade: string | null;
+  require_stop_loss: boolean;
+  require_initial_risk: boolean;
+  require_playbook: boolean;
+  require_pre_trade_checklist: boolean;
+  require_post_trade_review: boolean;
+  require_daily_journal: boolean;
+  weekly_pnl_target: string | null;
+  weekly_min_adherence_pct: string;
+  is_active: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RuleBreachItem {
+  rule_code: string;
+  severity: "critical" | "warning";
+  scope: "day" | "trade" | "habit";
+  date_local: string;
+  trade_id: string | null;
+  account_id: string | null;
+  rule_set_name: string;
+  message: string;
+}
+
+export interface DayRuleEvaluation {
+  date: string;
+  trade_count: number;
+  net_pnl: string;
+  adherence_score_pct: string;
+  breach_count: number;
+  critical_breach_count: number;
+  breaches: RuleBreachItem[];
+  has_pre_market_done: boolean;
+  has_post_market_done: boolean;
+  has_daily_journal: boolean;
+}
+
+export interface TopViolatedRuleItem {
+  rule_code: string;
+  count: number;
+  label: string;
+}
+
+export interface HabitCompletionMetrics {
+  pre_market_pct: string | null;
+  post_market_pct: string | null;
+  post_review_pct: string | null;
+  checklist_pct: string | null;
+  trading_days: number;
+  closed_trades: number;
+}
+
+export interface CoachingLoopSummary {
+  window_label: string;
+  date_from: string;
+  date_to: string;
+  display_timezone: string;
+  active_rule_set_names: string[];
+  total_trading_days: number;
+  green_days_no_breach: number;
+  current_clean_day_streak: number;
+  best_clean_day_streak: number;
+  overall_adherence_score_pct: string;
+  total_breaches: number;
+  critical_breaches: number;
+  top_violated_rules: TopViolatedRuleItem[];
+  habit_completion: HabitCompletionMetrics;
+  weekly_pnl: string;
+  weekly_pnl_target: string | null;
+  weekly_target_progress_pct: string | null;
+  day_evaluations: DayRuleEvaluation[];
+  action_items: string[];
 }

@@ -7,6 +7,7 @@ import { EquityCurveChart } from "@/components/AnalyticsCharts";
 import { AppShell } from "@/components/AppShell";
 import { LogTradeModal } from "@/components/LogTradeModal";
 import {
+  evaluateCoachingLoop,
   getAnalyticsOverview,
   listAccounts,
   listInstruments,
@@ -16,6 +17,7 @@ import {
 } from "@/lib/api";
 import type {
   AnalyticsOverviewResponse,
+  CoachingLoopSummary,
   Instrument,
   StrategyPlaybook,
   TradePlan,
@@ -30,17 +32,19 @@ export default function OverviewPage() {
   const [trades, setTrades] = useState<TradeRoundTrip[]>([]);
   const [plans, setPlans] = useState<TradePlan[]>([]);
   const [overview, setOverview] = useState<AnalyticsOverviewResponse | null>(null);
+  const [coaching, setCoaching] = useState<CoachingLoopSummary | null>(null);
   const [logOpen, setLogOpen] = useState(false);
 
   const loadData = useCallback(async () => {
     try {
-      const [accts, insts, strats, trList, plList, ov] = await Promise.all([
+      const [accts, insts, strats, trList, plList, ov, coach] = await Promise.all([
         listAccounts(),
         listInstruments(),
         listStrategies(),
         listTrades({ limit: 8 }),
         listPlans(),
         getAnalyticsOverview(),
+        evaluateCoachingLoop({ days: 7 }).catch(() => null),
       ]);
       setAccounts(accts);
       setInstruments(insts);
@@ -48,6 +52,7 @@ export default function OverviewPage() {
       setTrades(trList.items);
       setPlans(plList);
       setOverview(ov);
+      setCoaching(coach);
     } catch {
       // Handled gracefully by empty workstation states
     }
@@ -165,6 +170,44 @@ export default function OverviewPage() {
               </div>
             </div>
           </section>
+
+          {coaching && (
+            <section className="flex flex-col justify-between gap-3 rounded-lg border border-border bg-surface p-4 text-xs sm:flex-row sm:items-center">
+              <div className="flex flex-wrap items-center gap-4 font-mono">
+                <div>
+                  <span className="text-muted">7D ADHERENCE: </span>
+                  <span className="font-semibold text-ink">
+                    {coaching.overall_adherence_score_pct}%
+                  </span>
+                </div>
+                <div>
+                  <span className="text-muted">CLEAN STREAK: </span>
+                  <span className="font-semibold text-gain">
+                    {coaching.current_clean_day_streak}d
+                  </span>
+                </div>
+                <div>
+                  <span className="text-muted">BREACHES: </span>
+                  <span
+                    className={`font-semibold ${
+                      coaching.critical_breaches > 0 ? "text-loss" : "text-ink"
+                    }`}
+                  >
+                    {coaching.total_breaches} ({coaching.critical_breaches} critical)
+                  </span>
+                </div>
+              </div>
+              <div className="flex items-center gap-3">
+                <span className="text-muted">{coaching.action_items[0]}</span>
+                <Link
+                  href="/plan?tab=rules"
+                  className="shrink-0 font-semibold text-accent hover:underline"
+                >
+                  Rules &amp; Habits &rarr;
+                </Link>
+              </div>
+            </section>
+          )}
 
           <section className="rounded-lg border border-border bg-surface p-4">
             <div className="mb-2 flex items-center justify-between">

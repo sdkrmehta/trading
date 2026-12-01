@@ -22,6 +22,7 @@ from app.models.journal import (
 )
 from app.services.account_service import DomainError, get_user_account, parse_oid, validate_tz
 from app.services.audit_service import record_audit_event
+from app.services.rules_engine import evaluate_rules_and_habits
 
 
 def journal_doc_to_public(doc: dict[str, Any]) -> JournalEntryPublic:
@@ -181,12 +182,26 @@ async def get_calendar_month(
     trades = await db["positions_roundtrips"].find(trade_query).to_list(length=5000)
 
     month_prefix = f"{year:04d}-{month:02d}"
+    date_from_str = f"{month_prefix}-01"
+    date_to_str = f"{month_prefix}-{last_day:02d}"
     journal_docs = await db["journal_entries"].find(
         {
             "user_id": user_id,
-            "date": {"$gte": f"{month_prefix}-01", "$lte": f"{month_prefix}-{last_day:02d}"},
+            "date": {"$gte": date_from_str, "$lte": date_to_str},
         }
     ).to_list(length=500)
+    rule_sets = await db["goals_rules"].find({"user_id": user_id}).to_list(length=200)
+    rule_summary = evaluate_rules_and_habits(
+        trades=trades,
+        journal_entries=journal_docs,
+        rule_sets=rule_sets,
+        display_timezone=tz_name,
+        date_from=date_from_str,
+        date_to=date_to_str,
+        window_label=month_prefix,
+        account_id=account_id,
+    )
+    eval_by_date = {d.date: d for d in rule_summary.day_evaluations}
 
     journal_by_date: dict[str, list[dict[str, Any]]] = {}
     for j in journal_docs:
@@ -239,7 +254,16 @@ async def get_calendar_month(
     for day_str in all_dates:
         b = buckets.get(day_str)
         j_list = journal_by_date.get(day_str, [])
-        violations = sum(len(j.get("rule_violations", [])) for j in j_list)
+        day_eval = eval_by_date.get(day_str)
+        manual_violations = sum(len(j.get("rule_violations", [])) for j in j_list)
+        violations = day_eval.breach_count if day_eval is not None else manual_violations
+        crit_count = day_eval.critical_breach_count if day_eval is not None else 0
+        adherence = day_eval.adherence_score_pct if day_eval is not None else Decimal("100")
+        b_codes = [item.rule_code for item in day_eval.breaches] if day_eval else []
+        b_msgs = [item.message for item in day_eval.breaches] if day_eval else []
+        pre_done = day_eval.has_pre_market_done if day_eval else False
+        post_done = day_eval.has_post_market_done if day_eval else False
+
         if b is not None:
             total_trades += b["trade_count"]
             total_net_pnl += b["net_pnl"]
@@ -255,6 +279,12 @@ async def get_calendar_month(
                     daily_r=b["r_sum"] if b["has_r"] else None,
                     screenshot_count=b["screenshot_count"],
                     rule_violation_count=violations,
+                    critical_breach_count=crit_count,
+                    adherence_score_pct=adherence,
+                    breach_codes=b_codes,
+                    breach_messages=b_msgs,
+                    pre_market_done=pre_done,
+                    post_market_done=post_done,
                     has_journal_entry=len(j_list) > 0,
                     trade_ids=b["trade_ids"],
                 )
@@ -272,6 +302,12 @@ async def get_calendar_month(
                     daily_r=None,
                     screenshot_count=0,
                     rule_violation_count=violations,
+                    critical_breach_count=crit_count,
+                    adherence_score_pct=adherence,
+                    breach_codes=b_codes,
+                    breach_messages=b_msgs,
+                    pre_market_done=pre_done,
+                    post_market_done=post_done,
                     has_journal_entry=True,
                     trade_ids=[],
                 )
