@@ -1,31 +1,123 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import re
+import secrets
+from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Protocol, TypeVar
 
 import httpx
+import structlog
 from pydantic import BaseModel, ValidationError
 
 from app.models.ai import ProviderName, TokenUsageMetrics
 from app.services.account_service import DomainError
 
+logger = structlog.get_logger(__name__)
+
 SchemaT = TypeVar("SchemaT", bound=BaseModel)
 
 DEPRECATED_GEMINI_PREFIXES = ("gemini-1.", "gemini-2.0", "gemini-2.5")
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+GEMINI_FALLBACK_ORDER: tuple[str, ...] = (
+    "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.6-flash",
+    "gemini-3.1-flash-lite",
+)
+GEMINI_4_FALLBACK_ORDER: tuple[str, ...] = (
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
+)
+DEFAULT_RETRY_DELAYS: tuple[float, ...] = (0.6, 1.5)
+_RETRYABLE_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
+_FALLBACK_HTTP_STATUSES = frozenset({404, 429, 500, 502, 503, 504})
+_SECRET_TOKEN_RE = re.compile(r"(AIza[0-9A-Za-z_-]+|sk-[0-9A-Za-z_-]+|gsk_[0-9A-Za-z_-]+)")
 
 # Approximate USD cost per 1,000,000 tokens (input, output) for spend tracking & caps.
 MODEL_PRICING_PER_1M: dict[str, tuple[Decimal, Decimal]] = {
     "gemini-3.8-flash": (Decimal("0.15"), Decimal("0.60")),
+    "gemini-3.6-flash": (Decimal("0.15"), Decimal("0.60")),
     "gemini-3.5-flash-lite": (Decimal("0.075"), Decimal("0.30")),
     "gemini-3.1-flash-lite": (Decimal("0.075"), Decimal("0.30")),
+    "gemini-4-hydrogen": (Decimal("0.25"), Decimal("1.00")),
     "gemini-4-argon": (Decimal("1.25"), Decimal("5.00")),
+    "gemini-4-neon": (Decimal("2.00"), Decimal("8.00")),
+    "gemini-4-carbon": (Decimal("2.50"), Decimal("10.00")),
 }
 DEFAULT_PRICING_PER_1M = (Decimal("0.25"), Decimal("1.00"))
+
+
+def _build_gemini_generation_config(model: str) -> dict[str, Any]:
+    """Build Gemini `generateContent` generationConfig without deprecated v3+ sampling params."""
+    config: dict[str, Any] = {"responseMimeType": "application/json"}
+    lower = model.lower()
+    if lower.startswith(("gemini-3.", "gemini-4-")):
+        # Gemini 3.5+ / 4 deprecate temperature, topP, and topK.
+        # Keep thinking depth low on non-lite models to reduce latency & 503 risk.
+        if "lite" not in lower:
+            config["thinkingConfig"] = {"thinkingLevel": "low"}
+    else:
+        config["temperature"] = 0.2
+    return config
+
+
+def _candidate_models(provider: ProviderName, primary_model: str) -> list[str]:
+    if provider != "gemini":
+        return [primary_model]
+    candidates = [primary_model]
+    extras = (
+        GEMINI_4_FALLBACK_ORDER
+        if primary_model.lower().startswith("gemini-4-")
+        else GEMINI_FALLBACK_ORDER
+    )
+    for m in extras:
+        if m not in candidates:
+            candidates.append(m)
+    return candidates
+
+
+def _extract_provider_error_details(resp: httpx.Response) -> tuple[str | None, str]:
+    """Extract sanitized upstream error status and message without leaking secrets."""
+    err_status: str | None = None
+    raw_msg = ""
+    try:
+        payload = resp.json()
+    except Exception:
+        payload = None
+
+    if isinstance(payload, dict):
+        err_obj = payload.get("error")
+        if isinstance(err_obj, dict):
+            if err_obj.get("status"):
+                err_status = str(err_obj["status"]).strip()
+            if err_obj.get("message"):
+                raw_msg = str(err_obj["message"]).strip()
+        if not raw_msg and payload.get("message"):
+            raw_msg = str(payload["message"]).strip()
+
+    if not raw_msg:
+        return err_status, ""
+    sanitized = _SECRET_TOKEN_RE.sub("[REDACTED]", raw_msg).replace("\n", " ").strip()
+    if len(sanitized) > 220:
+        sanitized = f"{sanitized[:217]}..."
+    return err_status, sanitized
+
+
+def _compute_retry_sleep(base_delay: float, resp: httpx.Response | None) -> float:
+    if base_delay <= 0:
+        return 0.0
+    if resp is not None:
+        retry_after = resp.headers.get("retry-after")
+        if retry_after and retry_after.isdigit():
+            return min(3.0, float(retry_after))
+    jitter = (secrets.randbelow(250) / 1000.0) * base_delay
+    return base_delay + jitter
 
 
 def normalize_model_name(provider: ProviderName, model: str | None) -> str:
@@ -88,8 +180,17 @@ class AIProviderProtocol(Protocol):
 class ToolFreeHttpAiGateway:
     """Provider-independent, strictly tool-free JSON AI gateway over HTTPS REST."""
 
-    def __init__(self, transport: httpx.AsyncBaseTransport | None = None) -> None:
+    def __init__(
+        self,
+        transport: httpx.AsyncBaseTransport | None = None,
+        retry_delays: Sequence[float] | None = None,
+    ) -> None:
         self._transport = transport
+        self._retry_delays: tuple[float, ...] = (
+            tuple(float(d) for d in retry_delays)
+            if retry_delays is not None
+            else DEFAULT_RETRY_DELAYS
+        )
 
     async def generate_json(
         self,
@@ -105,6 +206,7 @@ class ToolFreeHttpAiGateway:
         timeout_seconds: float = 45.0,
     ) -> GatewayJsonResult:
         resolved_model = normalize_model_name(provider, model)
+        candidates = _candidate_models(provider, resolved_model)
         schema_hint = json.dumps(schema_model.model_json_schema(), separators=(",", ":"))
         enforced_system = (
             f"{system_instruction}\n\n"
@@ -116,27 +218,80 @@ class ToolFreeHttpAiGateway:
             f"TARGET_JSON_SCHEMA: {schema_hint}"
         )
 
-        if provider == "gemini":
-            raw_text, usage = await self._call_gemini(
-                model=resolved_model,
-                api_key=api_key,
-                base_url=base_url,
-                system_instruction=enforced_system,
-                user_prompt=user_prompt,
-                images=images or [],
-                timeout_seconds=timeout_seconds,
-            )
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(5.0, timeout_seconds)
+        last_transient_error: DomainError | None = None
+        attempted_models: list[str] = []
+        raw_text = ""
+        usage = TokenUsageMetrics()
+        model_used = resolved_model
+
+        for idx, candidate_model in enumerate(candidates):
+            remaining = deadline - loop.time()
+            if idx > 0 and remaining < 4.0:
+                break
+            per_attempt_timeout = max(4.0, min(timeout_seconds, remaining))
+            attempted_models.append(candidate_model)
+            try:
+                if provider == "gemini":
+                    raw_text, usage = await self._call_gemini(
+                        model=candidate_model,
+                        api_key=api_key,
+                        base_url=base_url,
+                        system_instruction=enforced_system,
+                        user_prompt=user_prompt,
+                        images=images or [],
+                        timeout_seconds=per_attempt_timeout,
+                        deadline=deadline,
+                    )
+                else:
+                    raw_text, usage = await self._call_openai_compatible(
+                        provider=provider,
+                        model=candidate_model,
+                        api_key=api_key,
+                        base_url=base_url,
+                        system_instruction=enforced_system,
+                        user_prompt=user_prompt,
+                        images=images or [],
+                        timeout_seconds=per_attempt_timeout,
+                        deadline=deadline,
+                    )
+                model_used = candidate_model
+                if idx > 0:
+                    logger.warning(
+                        "AI request succeeded with fallback model",
+                        provider=provider,
+                        primary_model=resolved_model,
+                        fallback_model=candidate_model,
+                    )
+                break
+            except DomainError as exc:
+                if exc.status_code in _FALLBACK_HTTP_STATUSES and idx + 1 < len(candidates):
+                    if last_transient_error is None:
+                        last_transient_error = exc
+                    logger.warning(
+                        "AI model unavailable after retries; trying fallback",
+                        provider=provider,
+                        failed_model=candidate_model,
+                        next_model=candidates[idx + 1],
+                        status_code=exc.status_code,
+                    )
+                    continue
+                if last_transient_error is not None and exc.status_code in _FALLBACK_HTTP_STATUSES:
+                    tried = ", ".join(attempted_models[1:])
+                    raise DomainError(
+                        f"{last_transient_error.message} (also tried fallback models: {tried})",
+                        status_code=last_transient_error.status_code,
+                    ) from exc
+                raise
         else:
-            raw_text, usage = await self._call_openai_compatible(
-                provider=provider,
-                model=resolved_model,
-                api_key=api_key,
-                base_url=base_url,
-                system_instruction=enforced_system,
-                user_prompt=user_prompt,
-                images=images or [],
-                timeout_seconds=timeout_seconds,
-            )
+            if last_transient_error is not None:
+                tried = ", ".join(attempted_models[1:])
+                suffix = f" (also tried fallback models: {tried})" if tried else ""
+                raise DomainError(
+                    f"{last_transient_error.message}{suffix}",
+                    status_code=last_transient_error.status_code,
+                )
 
         cleaned_json = _extract_json_text(raw_text)
         try:
@@ -151,8 +306,62 @@ class ToolFreeHttpAiGateway:
         return GatewayJsonResult(
             data=validated.model_dump(mode="json"),
             token_usage=usage,
-            model_used=resolved_model,
+            model_used=model_used,
         )
+
+    async def _post_json_with_retries(
+        self,
+        *,
+        provider: ProviderName,
+        url: str,
+        headers: dict[str, str],
+        payload: dict[str, Any],
+        timeout_seconds: float,
+        deadline: float | None = None,
+    ) -> httpx.Response:
+        max_attempts = 1 + len(self._retry_delays)
+        loop = asyncio.get_running_loop()
+        effective_deadline = deadline if deadline is not None else loop.time() + timeout_seconds
+        provider_label = "Gemini" if provider == "gemini" else provider
+
+        async with httpx.AsyncClient(timeout=timeout_seconds, transport=self._transport) as client:
+            for attempt in range(max_attempts):
+                try:
+                    resp = await client.post(url, headers=headers, json=payload)
+                except httpx.TimeoutException as exc:
+                    raise DomainError(
+                        f"{provider_label} API request timed out",
+                        status_code=504,
+                    ) from exc
+                except httpx.HTTPError as exc:
+                    if attempt + 1 < max_attempts:
+                        sleep_s = _compute_retry_sleep(self._retry_delays[attempt], None)
+                        if effective_deadline - loop.time() > sleep_s + 2.0:
+                            if sleep_s > 0:
+                                await asyncio.sleep(sleep_s)
+                            continue
+                    raise DomainError(
+                        f"Unable to reach {provider_label} API",
+                        status_code=502,
+                    ) from exc
+
+                if resp.status_code in _RETRYABLE_HTTP_STATUSES and attempt + 1 < max_attempts:
+                    sleep_s = _compute_retry_sleep(self._retry_delays[attempt], resp)
+                    if effective_deadline - loop.time() > sleep_s + 2.0 or sleep_s == 0:
+                        logger.warning(
+                            "Transient AI provider error; retrying",
+                            provider=provider,
+                            upstream_status=resp.status_code,
+                            attempt=attempt + 1,
+                        )
+                        if sleep_s > 0:
+                            await asyncio.sleep(sleep_s)
+                        continue
+
+                self._raise_for_provider_status(provider=provider, resp=resp)
+                return resp
+
+        raise DomainError(f"{provider_label} API request failed after retries", status_code=503)
 
     async def _call_gemini(
         self,
@@ -164,6 +373,7 @@ class ToolFreeHttpAiGateway:
         user_prompt: str,
         images: list[GatewayImagePart],
         timeout_seconds: float,
+        deadline: float | None = None,
     ) -> tuple[str, TokenUsageMetrics]:
         parts: list[dict[str, Any]] = [{"text": user_prompt}]
         for img in images:
@@ -179,26 +389,18 @@ class ToolFreeHttpAiGateway:
         payload: dict[str, Any] = {
             "systemInstruction": {"parts": [{"text": system_instruction}]},
             "contents": [{"role": "user", "parts": parts}],
-            "generationConfig": {
-                "responseMimeType": "application/json",
-                "temperature": 0.2,
-            },
+            "generationConfig": _build_gemini_generation_config(model),
         }
 
         url = f"{base_url.rstrip('/')}/v1beta/models/{model}:generateContent"
-        async with httpx.AsyncClient(timeout=timeout_seconds, transport=self._transport) as client:
-            try:
-                resp = await client.post(
-                    url,
-                    headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
-                    json=payload,
-                )
-            except httpx.TimeoutException as exc:
-                raise DomainError("Gemini API request timed out", status_code=504) from exc
-            except httpx.HTTPError as exc:
-                raise DomainError("Unable to reach Gemini API", status_code=502) from exc
-
-        self._raise_for_provider_status(provider="gemini", resp=resp)
+        resp = await self._post_json_with_retries(
+            provider="gemini",
+            url=url,
+            headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+            payload=payload,
+            timeout_seconds=timeout_seconds,
+            deadline=deadline,
+        )
         body = resp.json()
         candidates = body.get("candidates") or []
         if not candidates:
@@ -234,6 +436,7 @@ class ToolFreeHttpAiGateway:
         user_prompt: str,
         images: list[GatewayImagePart],
         timeout_seconds: float,
+        deadline: float | None = None,
     ) -> tuple[str, TokenUsageMetrics]:
         if images:
             content_parts: list[dict[str, Any]] = [{"type": "text", "text": user_prompt}]
@@ -261,19 +464,14 @@ class ToolFreeHttpAiGateway:
 
         url = f"{base_url.rstrip('/')}/chat/completions"
         req_headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-        async with httpx.AsyncClient(timeout=timeout_seconds, transport=self._transport) as client:
-            try:
-                resp = await client.post(
-                    url,
-                    headers=req_headers,
-                    json=payload,
-                )
-            except httpx.TimeoutException as exc:
-                raise DomainError(f"{provider} API request timed out", status_code=504) from exc
-            except httpx.HTTPError as exc:
-                raise DomainError(f"Unable to reach {provider} API", status_code=502) from exc
-
-        self._raise_for_provider_status(provider=provider, resp=resp)
+        resp = await self._post_json_with_retries(
+            provider=provider,
+            url=url,
+            headers=req_headers,
+            payload=payload,
+            timeout_seconds=timeout_seconds,
+            deadline=deadline,
+        )
         body = resp.json()
         choices = body.get("choices") or []
         if not choices:
@@ -295,18 +493,37 @@ class ToolFreeHttpAiGateway:
 
     @staticmethod
     def _raise_for_provider_status(*, provider: ProviderName, resp: httpx.Response) -> None:
+        if resp.status_code < 400:
+            return
+        err_status, err_msg = _extract_provider_error_details(resp)
+        status_note = (
+            f"HTTP {resp.status_code} {err_status}" if err_status else f"HTTP {resp.status_code}"
+        )
+        detail = f": {err_msg}" if err_msg else ""
+
         if resp.status_code in (401, 403):
             raise DomainError(
-                f"{provider} API authentication failed: verify API key and permissions.",
+                f"{provider} API authentication failed ({status_note}): "
+                f"verify API key and permissions{detail}",
                 status_code=401,
             )
         if resp.status_code == 429:
             raise DomainError(
-                f"{provider} API rate limit reached. Retry shortly or switch model/provider.",
+                f"{provider} API rate limit reached ({status_note}). "
+                f"Retry shortly or switch model/provider{detail}",
                 status_code=429,
             )
-        if resp.status_code >= 400:
+        if resp.status_code == 503:
             raise DomainError(
-                f"{provider} API error (HTTP {resp.status_code}).",
-                status_code=502,
+                f"{provider} API overloaded/unavailable ({status_note}){detail or '.'}",
+                status_code=503,
             )
+        if resp.status_code == 504:
+            raise DomainError(
+                f"{provider} API gateway timeout ({status_note}){detail or '.'}",
+                status_code=504,
+            )
+        raise DomainError(
+            f"{provider} API error ({status_note}){detail or '.'}",
+            status_code=502,
+        )

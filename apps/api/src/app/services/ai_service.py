@@ -1293,6 +1293,55 @@ async def summarize_period(
     return saved
 
 
+_SYMBOL_ALIASES: dict[str, tuple[str, ...]] = {
+    "GOLD": ("XAUUSD", "XAU"),
+    "XAU": ("XAUUSD", "XAU", "GOLD"),
+    "SILVER": ("XAGUSD", "XAG"),
+    "XAG": ("XAGUSD", "XAG", "SILVER"),
+    "OIL": ("USOIL", "UKOIL", "XTIUSD", "XBRUSD", "WTI"),
+    "WTI": ("USOIL", "XTIUSD"),
+    "BRENT": ("UKOIL", "XBRUSD"),
+    "BITCOIN": ("BTCUSD", "BTC"),
+    "ETHEREUM": ("ETHUSD", "ETH"),
+    "NASDAQ": ("USTEC", "NAS100", "NDX"),
+    "SP500": ("US500", "SPX500"),
+    "DOW": ("US30", "DJ30"),
+}
+
+
+def _symbol_matches(trade_symbol: str, requested_symbol: str) -> bool:
+    t_sym = trade_symbol.strip().upper()
+    req = requested_symbol.strip().upper()
+    if not req:
+        return True
+    if t_sym == req:
+        return True
+    # Support broker suffixes such as EURUSDm, XAUUSDc, XAUUSD.raw, etc.
+    for suffix in ("M", "C", ".M", ".C", ".RAW", "_RAW", "#"):
+        if t_sym.removesuffix(suffix) == req or req.removesuffix(suffix) == t_sym:
+            return True
+    aliases = _SYMBOL_ALIASES.get(req)
+    if aliases:
+        return any(t_sym.startswith(alias) for alias in aliases)
+    return t_sym.startswith(req) and len(t_sym) <= len(req) + 4
+
+
+def _compact_qa_trade_row(t: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "trade_id": str(t["_id"]),
+        "symbol": str(t.get("symbol", "")),
+        "direction": t.get("direction"),
+        "status": t.get("status"),
+        "open_time": _json_safe(t.get("open_time")),
+        "close_time": _json_safe(t.get("close_time")),
+        "qty": _json_safe(t.get("total_entry_qty")),
+        "avg_entry_price": _json_safe(t.get("avg_entry_price")),
+        "avg_exit_price": _json_safe(t.get("avg_exit_price")),
+        "net_pnl": _json_safe(t.get("net_pnl")),
+        "currency": t.get("currency"),
+    }
+
+
 def _filter_trades_by_plan(
     *,
     closed_trades: list[dict[str, Any]],
@@ -1310,7 +1359,7 @@ def _filter_trades_by_plan(
 
     filtered: list[dict[str, Any]] = []
     for t in closed_trades:
-        if plan.symbol and str(t.get("symbol", "")).upper() != plan.symbol.strip().upper():
+        if plan.symbol and not _symbol_matches(str(t.get("symbol", "")), plan.symbol):
             continue
         if plan.direction and t.get("direction") != plan.direction:
             continue
@@ -1367,7 +1416,14 @@ async def answer_journal_question(
         date_from=payload.date_from,
         date_to=payload.date_to,
     )
-    known_symbols = sorted({str(t["symbol"]) for t in ctx["closed_trades"]})
+    open_query: dict[str, Any] = {"user_id": user_id, "status": "open"}
+    if payload.account_id:
+        open_query["account_id"] = parse_oid(payload.account_id, "account_id")
+    open_trade_docs = await db["positions_roundtrips"].find(open_query).to_list(length=100)
+
+    known_symbols = sorted(
+        {str(t["symbol"]) for t in [*ctx["closed_trades"], *open_trade_docs] if t.get("symbol")}
+    )
     known_strategies = sorted(set(ctx["strategy_names"].values()))
     question_wrapped, q_red = wrap_untrusted_text("USER_QUESTION", payload.question)
 
@@ -1384,7 +1440,9 @@ async def answer_journal_question(
         base_url=_get_provider_base_url(settings, provider),
         system_instruction=(
             "Convert the trader question into a structured JournalQaQueryPlan filter JSON. "
-            "Set fields to null unless explicitly requested in the question."
+            "Set fields to null unless explicitly requested in the question. "
+            "When a question uses common names like gold, silver, oil, bitcoin, or nasdaq, "
+            "map symbol to the matching item in known_symbols (e.g. gold -> XAUUSD or XAUUSDm)."
         ),
         user_prompt=f"STAGE1_INPUT_JSON: {json.dumps(stage1_ctx, separators=(',', ':'))}",
         schema_model=JournalQaQueryPlan,
@@ -1399,12 +1457,18 @@ async def answer_journal_question(
         strategy_names=ctx["strategy_names"],
         display_timezone=user_timezone,
     )
+    open_subset = _filter_trades_by_plan(
+        closed_trades=open_trade_docs,
+        plan=query_plan,
+        strategy_names=ctx["strategy_names"],
+        display_timezone=user_timezone,
+    )
     kpis, _curve, assumptions = compute_equity_and_kpis(
         closed_trades=subset,
         starting_balance=ctx["starting_balance"],
         cash_movements=ctx["cash_movements"],
         planned_entries_by_plan_id=ctx["planned_entries"],
-        open_trades_count=ctx["open_trades_count"],
+        open_trades_count=len(open_subset) if query_plan.symbol else ctx["open_trades_count"],
         display_timezone=user_timezone,
     )
     strat_analytics = build_strategy_analytics(
@@ -1424,12 +1488,21 @@ async def answer_journal_question(
         assumptions=assumptions,
     )
 
-    supporting_trade_ids = [str(t["_id"]) for t in subset[:30]]
+    recent_closed = sorted(subset, key=_trade_open_utc, reverse=True)
+    recent_open = sorted(open_subset, key=_trade_open_utc, reverse=True)
+    supporting_trade_ids = [str(t["_id"]) for t in recent_closed[:30]]
+    supporting_open_ids = [str(t["_id"]) for t in recent_open[:10]]
+    all_valid_ids = set(supporting_trade_ids) | set(supporting_open_ids)
+
     deterministic_warnings = list(assumptions.sample_warnings)
     if assumptions.multi_currency_warning:
         deterministic_warnings.insert(0, assumptions.multi_currency_warning)
-    if len(subset) == 0:
-        deterministic_warnings.append("Zero matching closed trades found for these filters.")
+    if len(subset) == 0 and len(open_subset) == 0:
+        deterministic_warnings.append("Zero matching trades found for these filters.")
+    elif len(subset) == 0 and len(open_subset) > 0:
+        deterministic_warnings.append(
+            f"Zero closed trades matched; {len(open_subset)} matching open trade(s) found."
+        )
 
     stage2_verified = {
         "question": question_wrapped,
@@ -1440,6 +1513,7 @@ async def answer_journal_question(
             "date_to": payload.date_to.isoformat() if payload.date_to else None,
         },
         "sample_size": len(subset),
+        "open_sample_size": len(open_subset),
         "sample_warnings": deterministic_warnings,
         "kpis": kpis.model_dump(mode="json"),
         "breakdowns": {
@@ -1453,30 +1527,34 @@ async def answer_journal_question(
                 s.model_dump(mode="json") for s in risk_analytics.by_plan_adherence
             ],
         },
+        "matched_trades": [_compact_qa_trade_row(t) for t in recent_closed[:20]],
+        "open_matched_trades": [_compact_qa_trade_row(t) for t in recent_open[:10]],
         "supporting_trade_ids": supporting_trade_ids,
     }
     redacted_s2, redactions = redact_context_payload(stage2_verified)
     if q_red:
         redactions.append("redacted_question_sensitive_text")
 
-    # Stage 3: Grounded Synthesis citing verified Stage-2 aggregates
+    # Stage 3: Grounded Synthesis citing verified Stage-2 aggregates & matched trade details.
+    # Reuse stage1_res.model_used so Stage 3 avoids re-hitting a congested primary model.
     stage3_res = await gateway.generate_json(
         provider=provider,
-        model=model,
+        model=stage1_res.model_used,
         api_key=api_key,
         base_url=_get_provider_base_url(settings, provider),
         system_instruction=(
             "You answer trading journal questions strictly from Stage-2 deterministic metrics "
-            "in VERIFIED_DATA_JSON. Never calculate numbers yourself or invent trades. "
-            "Always mention sample_size and preserve sample_warnings cleanly."
+            "and verified matched_trades/open_matched_trades in VERIFIED_DATA_JSON. "
+            "Never calculate numbers yourself or invent trades. For entry/exit price or trade "
+            "questions, cite exact values from matched_trades/open_matched_trades and their "
+            "trade_id in evidence. Always mention sample_size and preserve sample_warnings cleanly."
         ),
         user_prompt=f"VERIFIED_DATA_JSON: {json.dumps(redacted_s2, separators=(',', ':'))}",
         schema_model=JournalQaResponseReport,
         timeout_seconds=settings.ai_request_timeout_seconds,
     )
 
-    valid_ids = set(supporting_trade_ids)
-    output = _sanitize_evidence_refs(stage3_res.data, valid_ids=valid_ids)
+    output = _sanitize_evidence_refs(stage3_res.data, valid_ids=all_valid_ids)
     output["question"] = payload.question
     output["query_filters_used"] = stage2_verified["query_filters_used"]
     output["sample_size"] = len(subset)

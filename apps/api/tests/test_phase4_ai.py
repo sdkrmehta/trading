@@ -10,9 +10,10 @@ import pytest
 from PIL import Image
 
 from app.core.logging import redact_secrets_processor
-from app.models.ai import TradeReviewReport
+from app.models.ai import JournalQaQueryPlan, TradeReviewReport
 from app.services.account_service import DomainError
 from app.services.ai_gateway import ToolFreeHttpAiGateway, normalize_model_name
+from app.services.ai_service import _filter_trades_by_plan
 from tests.conftest import create_test_client
 
 
@@ -504,7 +505,7 @@ async def test_ai_gateway_rejects_malformed_json_payload() -> None:
             json={"candidates": [{"content": {"parts": [{"text": "NOT_JSON_AT_ALL"}]}}]},
         )
 
-    gw = ToolFreeHttpAiGateway(transport=httpx.MockTransport(bad_handler))
+    gw = ToolFreeHttpAiGateway(transport=httpx.MockTransport(bad_handler), retry_delays=(0.0,))
     with pytest.raises(DomainError) as exc_info:
         await gw.generate_json(
             provider="gemini",
@@ -516,3 +517,263 @@ async def test_ai_gateway_rejects_malformed_json_payload() -> None:
             schema_model=TradeReviewReport,
         )
     assert exc_info.value.status_code == 502
+
+
+@pytest.mark.asyncio
+async def test_ai_gateway_retries_transient_503_and_applies_gemini_3_config() -> None:
+    seen_models: list[str] = []
+    seen_gen_configs: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_gen_configs.append(body.get("generationConfig", {}))
+        model_seg = request.url.path.split("/models/")[1].split(":")[0]
+        seen_models.append(model_seg)
+        if len(seen_models) < 2:
+            return httpx.Response(
+                503,
+                json={
+                    "error": {
+                        "code": 503,
+                        "message": "This model is currently experiencing high demand.",
+                        "status": "UNAVAILABLE",
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": json.dumps(
+                                        {
+                                            "schema_version": "1.0.0",
+                                            "summary": "Recovered on retry.",
+                                            "next_action": "Stay disciplined.",
+                                        }
+                                    )
+                                }
+                            ]
+                        }
+                    }
+                ],
+                "usageMetadata": {"promptTokenCount": 50, "candidatesTokenCount": 20},
+            },
+        )
+
+    gw = ToolFreeHttpAiGateway(transport=httpx.MockTransport(handler), retry_delays=(0.0, 0.0))
+    res = await gw.generate_json(
+        provider="gemini",
+        model="gemini-3.8-flash",
+        api_key="test-key",
+        base_url="https://generativelanguage.googleapis.com",
+        system_instruction="sys",
+        user_prompt="usr",
+        schema_model=TradeReviewReport,
+    )
+    assert res.model_used == "gemini-3.8-flash"
+    assert seen_models == ["gemini-3.8-flash", "gemini-3.8-flash"]
+    assert "temperature" not in seen_gen_configs[0]
+    assert seen_gen_configs[0]["thinkingConfig"] == {"thinkingLevel": "low"}
+
+
+@pytest.mark.asyncio
+async def test_ai_gateway_falls_back_on_persistent_503_and_preserves_error_details() -> None:
+    attempted: list[str] = []
+
+    def fallback_handler(request: httpx.Request) -> httpx.Response:
+        model_seg = request.url.path.split("/models/")[1].split(":")[0]
+        attempted.append(model_seg)
+        if model_seg == "gemini-3.8-flash":
+            return httpx.Response(
+                503,
+                json={
+                    "error": {
+                        "code": 503,
+                        "message": "This model is currently experiencing high demand.",
+                        "status": "UNAVAILABLE",
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": json.dumps(
+                                        {
+                                            "schema_version": "1.0.0",
+                                            "summary": "Served by fallback.",
+                                            "next_action": "Continue.",
+                                        }
+                                    )
+                                }
+                            ]
+                        }
+                    }
+                ],
+                "usageMetadata": {"promptTokenCount": 100, "candidatesTokenCount": 40},
+            },
+        )
+
+    gw = ToolFreeHttpAiGateway(transport=httpx.MockTransport(fallback_handler), retry_delays=(0.0,))
+    res = await gw.generate_json(
+        provider="gemini",
+        model="gemini-3.8-flash",
+        api_key="test-key",
+        base_url="https://generativelanguage.googleapis.com",
+        system_instruction="sys",
+        user_prompt="usr",
+        schema_model=TradeReviewReport,
+    )
+    assert res.model_used == "gemini-3.5-flash-lite"
+    assert attempted == ["gemini-3.8-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite"]
+
+    def all_503_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            503,
+            json={
+                "error": {
+                    "code": 503,
+                    "message": "This model is currently experiencing high demand.",
+                    "status": "UNAVAILABLE",
+                }
+            },
+        )
+
+    gw_all_down = ToolFreeHttpAiGateway(
+        transport=httpx.MockTransport(all_503_handler), retry_delays=(0.0,)
+    )
+    with pytest.raises(DomainError) as exc_info:
+        await gw_all_down.generate_json(
+            provider="gemini",
+            model="gemini-3.8-flash",
+            api_key="AIzaFakeKeyToScrub12345",
+            base_url="https://generativelanguage.googleapis.com",
+            system_instruction="sys",
+            user_prompt="usr",
+            schema_model=TradeReviewReport,
+        )
+    assert exc_info.value.status_code == 503
+    assert "HTTP 503 UNAVAILABLE" in exc_info.value.message
+    assert "high demand" in exc_info.value.message
+    assert "gemini-3.5-flash-lite" in exc_info.value.message
+
+    auth_calls = 0
+
+    def auth_fail_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal auth_calls
+        auth_calls += 1
+        return httpx.Response(401, json={"error": {"message": "API key not valid."}})
+
+    gw_auth = ToolFreeHttpAiGateway(
+        transport=httpx.MockTransport(auth_fail_handler), retry_delays=(0.0,)
+    )
+    with pytest.raises(DomainError) as auth_exc:
+        await gw_auth.generate_json(
+            provider="gemini",
+            model="gemini-3.8-flash",
+            api_key="bad-key",
+            base_url="https://generativelanguage.googleapis.com",
+            system_instruction="sys",
+            user_prompt="usr",
+            schema_model=TradeReviewReport,
+        )
+    assert auth_exc.value.status_code == 401
+    assert auth_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_qa_gold_alias_matching_and_entry_price_grounding() -> None:
+    # Verify gold/broker suffix alias matching in deterministic Stage-2 filtering
+    sample_trades = [
+        {"symbol": "XAUUSDm", "open_time": datetime(2026, 12, 1, 9, 0, tzinfo=UTC)},
+        {"symbol": "EURUSD", "open_time": datetime(2026, 12, 1, 10, 0, tzinfo=UTC)},
+    ]
+    matched_gold = _filter_trades_by_plan(
+        closed_trades=sample_trades,
+        plan=JournalQaQueryPlan(symbol="gold"),
+        strategy_names={},
+        display_timezone="UTC",
+    )
+    assert [t["symbol"] for t in matched_gold] == ["XAUUSDm"]
+
+    seen_prompts: list[str] = []
+
+    def qa_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        sys_text = body["systemInstruction"]["parts"][0]["text"]
+        usr_text = body["contents"][0]["parts"][0]["text"]
+        seen_prompts.append(usr_text)
+        if "JournalQaQueryPlan" in sys_text:
+            payload: dict[str, Any] = {
+                "symbol": "GOLD",
+                "direction": None,
+                "weekday": None,
+                "session": None,
+                "strategy_name": None,
+                "tag": None,
+                "provenance": None,
+                "focus_dimension": "symbol",
+            }
+        else:
+            assert (
+                '"avg_entry_price":"2650.5"' in usr_text
+                or '"avg_entry_price":"2650.50"' in usr_text
+            )
+            payload = {
+                "schema_version": "1.0.0",
+                "question": "what were my entry price on gold",
+                "query_filters_used": {"symbol": "GOLD"},
+                "answer": "Your XAUUSD long entered at 2650.5.",
+                "key_findings": ["Matched 1 XAUUSD trade with avg_entry_price 2650.5."],
+                "sample_size": 1,
+                "sample_warnings": [],
+                "uncertainty": [],
+                "evidence": [],
+            }
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": json.dumps(payload)}]}}]},
+        )
+
+    gw = ToolFreeHttpAiGateway(transport=httpx.MockTransport(qa_handler), retry_delays=(0.0,))
+    async with create_test_client(
+        ai_gateway_override=gw,
+        allow_open_registration=True,
+        gemini_api_key="AIzaFakeGeminiTestKey99999",
+    ) as (client, _mongo, _settings):
+        account_id = await _register_owner_and_account(client, email="gold-qa@example.com")
+        inst_res = await client.get("/api/v1/instruments", params={"q": "XAUUSD"})
+        assert inst_res.status_code == 200
+        assert inst_res.json()[0]["canonical_symbol"] == "XAUUSD"
+        xau_id = inst_res.json()[0]["id"]
+
+        t_res = await client.post(
+            "/api/v1/trades/manual",
+            json={
+                "account_id": account_id,
+                "instrument_id": xau_id,
+                "direction": "long",
+                "qty": "0.10",
+                "entry_price": "2650.50",
+                "exit_price": "2660.50",
+                "open_time": "2026-12-01T08:00:00Z",
+                "close_time": "2026-12-01T09:00:00Z",
+                "commission": "2",
+            },
+        )
+        assert t_res.status_code == 201
+
+        qa_res = await client.post(
+            "/api/v1/ai/qa",
+            json={"question": "what were my entry price on gold", "account_id": account_id},
+        )
+        assert qa_res.status_code == 200
+        assert "2650.5" in qa_res.json()["output_json"]["answer"]
