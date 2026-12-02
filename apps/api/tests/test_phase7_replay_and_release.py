@@ -82,40 +82,93 @@ async def test_phase7_candle_import_replay_exness_guard_backup_worker_and_prod_h
     def exness_transport_factory() -> httpx.MockTransport:
         def handler(request: httpx.Request) -> httpx.Response:
             path = request.url.path
-            if path.endswith("/account"):
+            if request.url.host == "api.exness-api.com":
+                if path == "/v1/trading/access-point":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "account_id": "EX-REPLAY-1",
+                            "access_point": "https://ap-replay.exness.com",
+                        },
+                    )
+                return httpx.Response(404, text="404 page not found")
+
+            assert request.url.host == "ap-replay.exness.com"
+            if path == "/v1/configuration/accounts/EX-REPLAY-1/account":
                 return httpx.Response(
                     200,
                     json={
-                        "account": {
-                            "account_id": "EX-REPLAY-1",
+                        "account_id": "EX-REPLAY-1",
+                        "create_date": "2025-01-01T00:00:00+00:00",
+                        "settings": {
                             "currency": "USD",
+                            "leverage": "200",
+                            "account_status": "active",
+                            "trade_mode": "enabled",
+                            "execution_mode": "market",
                             "accounting_mode": "hedging",
-                            "limits": {"history_max_days": 90, "max_deals_per_request": 200},
+                        },
+                    },
+                )
+            if path == "/v1/configuration/accounts/EX-REPLAY-1/limits":
+                return httpx.Response(
+                    200,
+                    json={
+                        "limits": {
+                            "rest": {
+                                "global_account_rate": {"limit": 100, "window_seconds": 60},
+                                "methods": [
+                                    {
+                                        "api_operation_id": "getDealsHistory",
+                                        "http_method": "GET",
+                                        "path": "/v1/history/accounts/{account_id}/deals",
+                                        "rate_limit": {"limit": 60, "window_seconds": 60},
+                                        "limits": {
+                                            "history_age_days": 90,
+                                            "history_range_days": 30,
+                                        },
+                                    }
+                                ],
+                            },
+                            "websocket": {"global_account_limits": {}, "endpoints": []},
                         }
                     },
                 )
-            if path.endswith("/market-data/candles"):
+            if path == "/v1/market-data/accounts/EX-REPLAY-1/candles":
+                assert request.url.params.get("instrument") == "EURUSD"
+                assert request.url.params.get("timeframe") == "M15"
                 return httpx.Response(
                     200,
                     json={
                         "candles": [
                             {
-                                "timestamp": "2026-12-01T12:00:00Z",
-                                "open": "1.1000",
-                                "high": "1.1050",
-                                "low": "1.0990",
-                                "close": "1.1040",
-                                "volume": "120",
+                                "time": "2026-12-01T12:00:00+00:00",
+                                "open": 1.1,
+                                "high": 1.105,
+                                "low": 1.099,
+                                "close": 1.104,
+                                "volume": 120,
                             }
                         ]
                     },
                 )
-            if path.endswith("/deals/history"):
-                return httpx.Response(200, json={"deals": [], "next_cursor": None})
-            if path.endswith("/orders/history"):
-                return httpx.Response(200, json={"orders": [], "next_cursor": None})
-            if path.endswith("/trading-snapshot"):
-                return httpx.Response(200, json={"positions": [], "orders": []})
+            if path == "/v1/history/accounts/EX-REPLAY-1/deals":
+                return httpx.Response(200, json={"items": [], "has_more": False})
+            if path == "/v1/history/accounts/EX-REPLAY-1/orders":
+                return httpx.Response(200, json={"items": [], "has_more": False})
+            if path == "/v1/trading/accounts/EX-REPLAY-1/snapshot":
+                return httpx.Response(
+                    200,
+                    json={
+                        "account_state": {
+                            "balance": "1000.00",
+                            "equity": "1000.00",
+                            "used_margin": "0.00",
+                        },
+                        "positions": [],
+                        "orders": [],
+                    },
+                )
             return httpx.Response(404, json={"detail": "Not found"})
 
         return httpx.MockTransport(handler)

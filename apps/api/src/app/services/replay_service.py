@@ -200,16 +200,23 @@ async def fetch_exness_candles_for_trade(
 
     transport = transport_factory() if transport_factory else None
     client = _build_exness_client(account_doc, settings, transport=transport)
+    ext_id = str(account_doc.get("external_account_id") or "")
     try:
         raw_bars = await client.get_candle_history(
+            external_account_id=ext_id,
             symbol=symbol,
             timeframe=timeframe,
             from_time=window_start,
             to_time=window_end,
-            limit=500,
         )
     except ExnessApiError as exc:
         raise DomainError(exc.message, status_code=exc.status_code) from exc
+
+    def _bar_num(bar: dict[str, Any], primary: str, fallback: str) -> str:
+        val = bar.get(primary)
+        if val is None:
+            val = bar.get(fallback)
+        return str(val) if val is not None else "0"
 
     parsed_bars: list[ParsedCandle] = []
     for row in raw_bars:
@@ -220,11 +227,11 @@ async def fetch_exness_candles_for_trade(
         parsed_bars.append(
             ParsedCandle(
                 timestamp=ts,
-                open=to_decimal(row.get("open", row.get("o")) or "0"),
-                high=to_decimal(row.get("high", row.get("h")) or "0"),
-                low=to_decimal(row.get("low", row.get("l")) or "0"),
-                close=to_decimal(row.get("close", row.get("c")) or "0"),
-                volume=to_decimal(row.get("volume", row.get("v")) or "0"),
+                open=to_decimal(_bar_num(row, "open", "o")),
+                high=to_decimal(_bar_num(row, "high", "h")),
+                low=to_decimal(_bar_num(row, "low", "l")),
+                close=to_decimal(_bar_num(row, "close", "c")),
+                volume=to_decimal(_bar_num(row, "volume", "v")),
             )
         )
 

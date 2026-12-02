@@ -36,10 +36,9 @@ def load_ed25519_private_key(raw_key: str) -> Ed25519PrivateKey:
             raise ValueError("PEM key is not an Ed25519 private key")
         return loaded
 
-    # Hex-encoded 32-byte seed (or 64-byte expanded key where first 32 bytes are seed)
+    # Hex-encoded 32-byte seed (or 64-byte expanded seed+pubkey from Exness Key Management)
     if all(ch in "0123456789abcdefABCDEF" for ch in cleaned) and len(cleaned) in (64, 128):
-        seed = bytes.fromhex(cleaned)[:32]
-        return Ed25519PrivateKey.from_private_bytes(seed)
+        return _ed25519_from_raw_bytes(bytes.fromhex(cleaned))
 
     # Base64 or base64url encoded 32-byte seed (or 64-byte NaCl keypair)
     for decoder in (
@@ -51,9 +50,17 @@ def load_ed25519_private_key(raw_key: str) -> Ed25519PrivateKey:
         except (ValueError, binascii.Error):
             continue
         if len(raw_bytes) in (32, 64):
-            return Ed25519PrivateKey.from_private_bytes(raw_bytes[:32])
+            return _ed25519_from_raw_bytes(raw_bytes)
 
     raise ValueError("Unsupported Ed25519 private key format")
+
+
+def _ed25519_from_raw_bytes(raw_bytes: bytes) -> Ed25519PrivateKey:
+    """Build an Ed25519 private key from a 32-byte seed or 64-byte seed+pubkey buffer."""
+    key = Ed25519PrivateKey.from_private_bytes(raw_bytes[:32])
+    if len(raw_bytes) == 64 and key.public_key().public_bytes_raw() != raw_bytes[32:]:
+        raise ValueError("Invalid 64-byte Ed25519 key: public key half does not match private seed")
+    return key
 
 
 def build_exn_payload_bytes(
@@ -66,8 +73,8 @@ def build_exn_payload_bytes(
     body: bytes = b"",
     sign_version: int = EXN_SIGN_VERSION,
 ) -> bytes:
-    """Assemble deterministic canonical JSON payload bytes for EXN-DATA and EXN-SIGN."""
-    body_hash = hashlib.sha256(body).hexdigest()
+    """Assemble canonical JSON payload bytes for EXN-DATA and EXN-SIGN per Exness API v1."""
+    body_hash = b64url_nopad(hashlib.sha256(body).digest())
     payload_obj: dict[str, Any] = {
         "api_key": api_key,
         "idempotency_key": idempotency_key,
@@ -77,7 +84,7 @@ def build_exn_payload_bytes(
         "path": path_with_query,
         "body_hash": body_hash,
     }
-    return json.dumps(payload_obj, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return json.dumps(payload_obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
 
 class ExnessRequestSigner:

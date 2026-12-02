@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -12,7 +13,7 @@ from cryptography.hazmat.primitives.serialization import (
     PrivateFormat,
 )
 
-from app.connectors.exness.client import ExnessReadOnlyClient
+from app.connectors.exness.client import ExnessApiError, ExnessReadOnlyClient
 from app.connectors.exness.signer import (
     ExnessRequestSigner,
     b64url_decode_nopad,
@@ -28,6 +29,8 @@ _FIXED_SEED_BYTES = bytes.fromhex(_FIXED_SEED_HEX)
 def test_ed25519_signer_fixed_test_vector_and_pem_formats() -> None:
     priv_obj = Ed25519PrivateKey.from_private_bytes(_FIXED_SEED_BYTES)
     pub_obj = priv_obj.public_key()
+    pub_raw = pub_obj.public_bytes_raw()
+    expanded_128_hex = _FIXED_SEED_HEX + pub_raw.hex()
     pem_text = priv_obj.private_bytes(
         encoding=Encoding.PEM,
         format=PrivateFormat.PKCS8,
@@ -38,6 +41,10 @@ def test_ed25519_signer_fixed_test_vector_and_pem_formats() -> None:
         api_key="exnsk-test-fixed-key",
         private_key_material=_FIXED_SEED_HEX,
     )
+    signer_128_hex = ExnessRequestSigner(
+        api_key="exnsk-test-fixed-key",
+        private_key_material=expanded_128_hex,
+    )
     signer_pem = ExnessRequestSigner(
         api_key="exnsk-test-fixed-key",
         private_key_material=pem_text,
@@ -47,7 +54,18 @@ def test_ed25519_signer_fixed_test_vector_and_pem_formats() -> None:
         private_key_material=b64url_nopad(_FIXED_SEED_BYTES),
     )
 
+    with pytest.raises(ValueError, match="public key half"):
+        ExnessRequestSigner(
+            api_key="exnsk-test-fixed-key",
+            private_key_material=_FIXED_SEED_HEX + ("ff" * 32),
+        )
+
     headers_hex = signer_hex.sign_request(
+        method="GET",
+        path_with_query="/v1/configuration/accounts/12345/account",
+        timestamp_ms=1773656070123,
+    )
+    headers_128 = signer_128_hex.sign_request(
         method="GET",
         path_with_query="/v1/configuration/accounts/12345/account",
         timestamp_ms=1773656070123,
@@ -63,7 +81,7 @@ def test_ed25519_signer_fixed_test_vector_and_pem_formats() -> None:
         timestamp_ms=1773656070123,
     )
 
-    assert headers_hex == headers_pem == headers_b64
+    assert headers_hex == headers_128 == headers_pem == headers_b64
     assert headers_hex["EXN-API-KEY"] == "exnsk-test-fixed-key"
     assert headers_hex["EXN-TIMESTAMP"] == "1773656070123"
     assert headers_hex["EXN-SIGN-VERSION"] == "1"
@@ -72,9 +90,7 @@ def test_ed25519_signer_fixed_test_vector_and_pem_formats() -> None:
     payload_json = json.loads(decoded_payload.decode("utf-8"))
     assert payload_json["method"] == "GET"
     assert payload_json["path"] == "/v1/configuration/accounts/12345/account"
-    assert payload_json["body_hash"] == (
-        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    )
+    assert payload_json["body_hash"] == "47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU"
 
     sig_bytes = b64url_decode_nopad(headers_hex["EXN-SIGN"])
     # Cryptographically verify Ed25519 signature against the matching public key
@@ -86,10 +102,46 @@ def test_ed25519_signer_fixed_test_vector_and_pem_formats() -> None:
 
 
 @pytest.mark.asyncio
+async def test_exness_structured_error_parsing_and_direct_access_point() -> None:
+    signer = ExnessRequestSigner(
+        api_key="exnsk-test-fixed-key",
+        private_key_material=_FIXED_SEED_HEX,
+    )
+
+    def err_handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "ap-direct99.exness.com"
+        return httpx.Response(
+            403,
+            json={
+                "code": 1002,
+                "error_message": "AUTH_PERMISSION_DENIED",
+                "description": "missing read scope for account",
+            },
+        )
+
+    client = ExnessReadOnlyClient(
+        access_point_url="https://ap-direct99.exness.com",
+        signer=signer,
+        transport=httpx.MockTransport(err_handler),
+    )
+    with pytest.raises(ExnessApiError) as exc_info:
+        await client.get_account_details("22000015604")
+    assert exc_info.value.status_code == 403
+    assert exc_info.value.api_code == 1002
+    assert exc_info.value.api_error_message == "AUTH_PERMISSION_DENIED"
+    assert "AUTH_PERMISSION_DENIED" in exc_info.value.message
+    assert "missing read scope for account" in exc_info.value.message
+
+
+@pytest.mark.asyncio
 async def test_exness_connect_test_incremental_sync_reconcile_and_revoke() -> None:
     priv_b64 = b64url_nopad(_FIXED_SEED_BYTES)
     pub_obj = Ed25519PrivateKey.from_private_bytes(_FIXED_SEED_BYTES).public_key()
-    state: dict[str, Any] = {"mode": "normal", "deals_calls": 0}
+    state: dict[str, Any] = {
+        "mode": "normal",
+        "deals_calls": 0,
+        "discovery_calls": 0,
+    }
 
     def handler(request: httpx.Request) -> httpx.Response:
         # Verify signed headers on every outgoing request
@@ -103,107 +155,207 @@ async def test_exness_connect_test_incremental_sync_reconcile_and_revoke() -> No
         )
 
         if state["mode"] == "rate_limit":
-            return httpx.Response(429, headers={"Retry-After": "45"}, json={"error": "rate limit"})
+            return httpx.Response(
+                429,
+                headers={"Retry-After": "45"},
+                json={"code": 3015, "error_message": "REQUEST_RATE_LIMIT"},
+            )
         if state["mode"] == "unauthorized":
-            return httpx.Response(401, json={"error": "invalid signature"})
+            return httpx.Response(
+                401,
+                json={"code": 1001, "error_message": "AUTH_INVALID_SIGNATURE"},
+            )
 
         path = request.url.path
+        if request.url.host == "api.exness-api.com":
+            if path == "/v1/trading/access-point":
+                state["discovery_calls"] += 1
+                assert request.url.params.get("account_id") == "998877"
+                return httpx.Response(
+                    200,
+                    json={
+                        "account_id": "998877",
+                        "access_point": "https://ap-test123.exness.com",
+                    },
+                )
+            return httpx.Response(404, text="404 page not found")
+
+        assert request.url.host == "ap-test123.exness.com"
+
         if path == "/v1/configuration/accounts/998877/account":
             return httpx.Response(
                 200,
                 json={
-                    "account": {
-                        "account_id": "998877",
+                    "account_id": "998877",
+                    "account_name": "Pro",
+                    "create_date": "2025-01-01T00:00:00+00:00",
+                    "settings": {
                         "currency": "USD",
+                        "leverage": "200",
+                        "account_status": "active",
+                        "trade_mode": "enabled",
+                        "execution_mode": "market",
                         "accounting_mode": "netting",
-                        "limits": {"history_max_days": 90, "max_deals_per_request": 200},
-                    }
+                    },
                 },
             )
-        if path == "/v1/accounts/998877/deals/history":
-            state["deals_calls"] += 1
-            cursor = request.url.params.get("cursor")
-            if cursor is None:
-                return httpx.Response(
-                    200,
-                    json={
-                        "deals": [
-                            {
-                                "deal_id": "EX-100",
-                                "type": "balance",
-                                "profit": "3000.00",
-                                "time": "2026-12-01T06:00:00Z",
-                                "comment": "Deposit",
-                            },
-                            {
-                                "deal_id": "EX-101",
-                                "order_id": "ORD-1",
-                                "symbol": "EURUSDm",
-                                "type": "buy",
-                                "entry": "in",
-                                "volume": "0.50",
-                                "price": "1.0800",
-                                "commission": "-3.50",
-                                "swap": "0",
-                                "time": "2026-12-01T08:00:00Z",
-                            },
-                        ],
-                        "next_cursor": "cursor-page-2",
-                    },
-                )
-            if cursor == "cursor-page-2":
-                return httpx.Response(
-                    200,
-                    json={
-                        "deals": [
-                            {
-                                "deal_id": "EX-102",
-                                "order_id": "ORD-2",
-                                "symbol": "EURUSDm",
-                                "type": "sell",
-                                "entry": "out",
-                                "volume": "0.50",
-                                "price": "1.0840",
-                                "commission": "-3.50",
-                                "swap": "-1.00",
-                                "profit": "200.00",
-                                "time": "2026-12-01T10:00:00Z",
-                            },
-                            {
-                                "deal_id": "EX-103",
-                                "order_id": "ORD-3",
-                                "symbol": "TSLA_UNSUPPORTED",
-                                "type": "buy",
-                                "entry": "in",
-                                "volume": "1.0",
-                                "price": "250.00",
-                                "time": "2026-12-01T11:00:00Z",
-                            },
-                        ],
-                        "next_cursor": "cursor-end",
-                    },
-                )
-            return httpx.Response(200, json={"deals": [], "next_cursor": "cursor-end"})
-        if path == "/v1/accounts/998877/orders/history":
+        if path == "/v1/configuration/accounts/998877/limits":
             return httpx.Response(
                 200,
                 json={
-                    "orders": [
-                        {
-                            "order_id": "ORD-1",
-                            "symbol": "EURUSDm",
-                            "type": "buy",
-                            "state": "filled",
-                            "volume": "0.50",
-                        }
-                    ]
+                    "limits": {
+                        "rest": {
+                            "global_account_rate": {"limit": 100, "window_seconds": 60},
+                            "methods": [
+                                {
+                                    "api_operation_id": "getDealsHistory",
+                                    "http_method": "GET",
+                                    "path": "/v1/history/accounts/{account_id}/deals",
+                                    "rate_limit": {"limit": 60, "window_seconds": 60},
+                                    "limits": {"history_age_days": 90, "history_range_days": 30},
+                                }
+                            ],
+                        },
+                        "websocket": {"global_account_limits": {}, "endpoints": []},
+                    }
                 },
             )
-        if path == "/v1/accounts/998877/trading-snapshot":
+        if path == "/v1/history/accounts/998877/deals":
+            state["deals_calls"] += 1
+            cursor = request.url.params.get("cursor")
+            if cursor is not None:
+                # OpenAPI v1 forbids combining cursor with from/to
+                assert "from" not in request.url.params
+                assert "to" not in request.url.params
+                if cursor == "cursor-page-2":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "items": [
+                                {
+                                    "event_time": "2026-12-01T10:00:00+00:00",
+                                    "deal": {
+                                        "deal_id": "EX-102",
+                                        "order_id": "ORD-2",
+                                        "instrument": "EURUSDm",
+                                        "type": "close",
+                                        "direction": "sell",
+                                        "volume": "0.50",
+                                        "price": "1.0840",
+                                        "commission": "-3.50",
+                                        "swap": "-1.00",
+                                        "profit": {"amount": "200.00", "currency": "USD"},
+                                        "create_time": "2026-12-01T10:00:00+00:00",
+                                    },
+                                },
+                                {
+                                    "event_time": "2026-12-01T11:00:00+00:00",
+                                    "deal": {
+                                        "deal_id": "EX-103",
+                                        "order_id": "ORD-3",
+                                        "instrument": "TSLA_UNSUPPORTED",
+                                        "type": "open",
+                                        "direction": "buy",
+                                        "volume": "1.0",
+                                        "price": "250.00",
+                                        "profit": {"amount": "0.00", "currency": "USD"},
+                                        "create_time": "2026-12-01T11:00:00+00:00",
+                                    },
+                                },
+                            ],
+                            "has_more": False,
+                        },
+                    )
+                return httpx.Response(200, json={"items": [], "has_more": False})
+
+            from_raw = request.url.params.get("from")
+            to_raw = request.url.params.get("to")
+            assert from_raw and to_raw
+            from_dt = datetime.fromisoformat(from_raw.replace("Z", "+00:00"))
+            to_dt = datetime.fromisoformat(to_raw.replace("Z", "+00:00"))
+            assert timedelta(seconds=1) <= (to_dt - from_dt) <= timedelta(days=30)
+
+            # Deliver deals only on the most recent window
+            if abs((datetime.now(UTC) - to_dt).total_seconds()) < 120:
+                return httpx.Response(
+                    200,
+                    json={
+                        "items": [
+                            {
+                                "event_time": "2026-12-01T06:00:00+00:00",
+                                "deal": {
+                                    "deal_id": "EX-100",
+                                    "type": "balance",
+                                    "profit": {"amount": "3000.00", "currency": "USD"},
+                                    "create_time": "2026-12-01T06:00:00+00:00",
+                                    "comment": "Deposit",
+                                },
+                            },
+                            {
+                                "event_time": "2026-12-01T08:00:00+00:00",
+                                "deal": {
+                                    "deal_id": "EX-101",
+                                    "order_id": "ORD-1",
+                                    "instrument": "EURUSDm",
+                                    "type": "open",
+                                    "direction": "buy",
+                                    "volume": "0.50",
+                                    "price": "1.0800",
+                                    "commission": "-3.50",
+                                    "swap": "0",
+                                    "profit": {"amount": "0.00", "currency": "USD"},
+                                    "create_time": "2026-12-01T08:00:00+00:00",
+                                },
+                            },
+                        ],
+                        "next_cursor": "cursor-page-2",
+                        "has_more": True,
+                    },
+                )
+            return httpx.Response(200, json={"items": [], "has_more": False})
+        if path == "/v1/history/accounts/998877/orders":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "event_time": "2026-12-01T08:00:00+00:00",
+                            "order": {
+                                "order_id": "ORD-1",
+                                "instrument": "EURUSDm",
+                                "direction": "buy",
+                                "order_type": "market",
+                                "state": "filled",
+                                "volume": "0.50",
+                                "create_time": "2026-12-01T08:00:00+00:00",
+                            },
+                        }
+                    ],
+                    "has_more": False,
+                },
+            )
+        if path == "/v1/trading/accounts/998877/snapshot":
             # Simulate an open position discrepancy on GBPUSD to verify reconciliation warning
             return httpx.Response(
                 200,
-                json={"positions": [{"symbol": "GBPUSD", "volume": "0.10"}]},
+                json={
+                    "account_state": {
+                        "balance": "3192.00",
+                        "equity": "3192.00",
+                        "used_margin": "0.00",
+                    },
+                    "orders": [],
+                    "positions": [
+                        {
+                            "position_id": "POS-GBP-1",
+                            "direction": "buy",
+                            "instrument": "GBPUSD",
+                            "volume": "0.10",
+                            "state": "open",
+                            "create_time": "2026-12-01T09:00:00+00:00",
+                        }
+                    ],
+                },
             )
         return httpx.Response(404)
 
