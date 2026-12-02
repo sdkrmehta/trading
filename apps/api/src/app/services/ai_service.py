@@ -1327,7 +1327,7 @@ def _symbol_matches(trade_symbol: str, requested_symbol: str) -> bool:
 
 
 def _compact_qa_trade_row(t: dict[str, Any]) -> dict[str, Any]:
-    return {
+    row: dict[str, Any] = {
         "trade_id": str(t["_id"]),
         "symbol": str(t.get("symbol", "")),
         "direction": t.get("direction"),
@@ -1340,6 +1340,14 @@ def _compact_qa_trade_row(t: dict[str, Any]) -> dict[str, Any]:
         "net_pnl": _json_safe(t.get("net_pnl")),
         "currency": t.get("currency"),
     }
+    for opt_key in ("planned_stop", "planned_target", "initial_planned_risk", "r_multiple"):
+        if t.get(opt_key) is not None:
+            row[opt_key] = _json_safe(t.get(opt_key))
+    if t.get("setup"):
+        row["setup"] = str(t["setup"])
+    if t.get("timeframe"):
+        row["timeframe"] = str(t["timeframe"])
+    return row
 
 
 def _filter_trades_by_plan(

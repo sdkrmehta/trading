@@ -777,3 +777,144 @@ async def test_qa_gold_alias_matching_and_entry_price_grounding() -> None:
         )
         assert qa_res.status_code == 200
         assert "2650.5" in qa_res.json()["output_json"]["answer"]
+
+
+@pytest.mark.asyncio
+async def test_ai_gateway_ignores_thought_parts_and_extracts_prose_wrapped_json() -> None:
+    def thought_and_prose_handler(request: httpx.Request) -> httpx.Response:
+        model_seg = request.url.path.split("/models/")[1].split(":")[0]
+        if model_seg == "gemini-3.8-flash":
+            # Case 1: Gemini thinking part precedes prose-wrapped JSON output
+            answer_json = json.dumps(
+                {
+                    "schema_version": "1.0.0",
+                    "summary": "Entry aligned cleanly with planned stop.",
+                    "next_action": "Repeat setup.",
+                }
+            )
+            return httpx.Response(
+                200,
+                json={
+                    "candidates": [
+                        {
+                            "finishReason": "STOP",
+                            "content": {
+                                "parts": [
+                                    {
+                                        "thought": True,
+                                        "text": "Thinking Process: evaluate trade timing...",
+                                    },
+                                    {
+                                        "text": (
+                                            "Here is your verified report:\n"
+                                            f"```json\n{answer_json}\n```\n"
+                                        ),
+                                    },
+                                ]
+                            },
+                        }
+                    ],
+                    "usageMetadata": {"promptTokenCount": 40, "candidatesTokenCount": 25},
+                },
+            )
+        return httpx.Response(404)
+
+    gw = ToolFreeHttpAiGateway(
+        transport=httpx.MockTransport(thought_and_prose_handler), retry_delays=(0.0,)
+    )
+    res = await gw.generate_json(
+        provider="gemini",
+        model="gemini-3.8-flash",
+        api_key="test-key",
+        base_url="https://generativelanguage.googleapis.com",
+        system_instruction="sys",
+        user_prompt="usr",
+        schema_model=TradeReviewReport,
+    )
+    assert res.data["summary"] == "Entry aligned cleanly with planned stop."
+
+    # Case 2: Thought-only response on primary model falls back cleanly to Flash-Lite
+    seen: list[str] = []
+
+    def thought_only_fallback_handler(request: httpx.Request) -> httpx.Response:
+        model_seg = request.url.path.split("/models/")[1].split(":")[0]
+        seen.append(model_seg)
+        if model_seg == "gemini-3.8-flash":
+            return httpx.Response(
+                200,
+                json={
+                    "candidates": [
+                        {
+                            "finishReason": "MAX_TOKENS",
+                            "content": {
+                                "parts": [{"thought": True, "text": "Only thinking prose..."}]
+                            },
+                        }
+                    ]
+                },
+            )
+        raw_obj = json.dumps(
+            {
+                "schema_version": "1.0.0",
+                "summary": "Recovered on fallback.",
+                "next_action": "Log R-multiple.",
+            }
+        )
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "finishReason": "STOP",
+                        "content": {"parts": [{"text": f"Summary {raw_obj} complete."}]},
+                    }
+                ]
+            },
+        )
+
+    gw2 = ToolFreeHttpAiGateway(
+        transport=httpx.MockTransport(thought_only_fallback_handler), retry_delays=(0.0,)
+    )
+    res2 = await gw2.generate_json(
+        provider="gemini",
+        model="gemini-3.8-flash",
+        api_key="test-key",
+        base_url="https://generativelanguage.googleapis.com",
+        system_instruction="sys",
+        user_prompt="usr",
+        schema_model=TradeReviewReport,
+    )
+    assert res2.model_used == "gemini-3.5-flash-lite"
+    assert res2.data["summary"] == "Recovered on fallback."
+    assert seen == ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
+
+    # Case 3: Persistent malformed response surfaces diagnostic finishReason and preview
+    def bad_prose_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "finishReason": "STOP",
+                        "content": {"parts": [{"text": "Plain prose without JSON."}]},
+                    }
+                ]
+            },
+        )
+
+    gw3 = ToolFreeHttpAiGateway(
+        transport=httpx.MockTransport(bad_prose_handler), retry_delays=(0.0,)
+    )
+    with pytest.raises(DomainError) as exc_info:
+        await gw3.generate_json(
+            provider="gemini",
+            model="gemini-3.8-flash",
+            api_key="test-key",
+            base_url="https://generativelanguage.googleapis.com",
+            system_instruction="sys",
+            user_prompt="usr",
+            schema_model=TradeReviewReport,
+        )
+    assert exc_info.value.status_code == 502
+    assert "finishReason=STOP" in exc_info.value.message
+    assert "Plain prose without JSON." in exc_info.value.message

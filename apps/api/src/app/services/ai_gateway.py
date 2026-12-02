@@ -141,11 +141,73 @@ def estimate_token_cost(model: str, input_tokens: int, output_tokens: int) -> De
 
 
 def _extract_json_text(raw_text: str) -> str:
-    stripped = raw_text.strip()
-    fence_match = re.match(r"^```(?:json)?\s*([\s\S]*?)\s*```$", stripped, re.IGNORECASE)
+    """Return the most likely JSON snippet from a provider response (stripping BOM & fences)."""
+    stripped = raw_text.lstrip("\ufeff").strip()
+    fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", stripped, re.IGNORECASE)
     if fence_match:
         return fence_match.group(1).strip()
+    unclosed_fence = re.match(r"^```(?:json)?\s*([\s\S]+)$", stripped, re.IGNORECASE)
+    if unclosed_fence:
+        return unclosed_fence.group(1).strip()
     return stripped
+
+
+def _parse_and_validate_json(raw_text: str, schema_model: type[SchemaT]) -> SchemaT:
+    """Parse structured JSON even if wrapped in prose/fences and validate against Pydantic."""
+    stripped = raw_text.lstrip("\ufeff").strip()
+    candidates_to_try: list[str] = []
+
+    extracted = _extract_json_text(stripped)
+    if extracted:
+        candidates_to_try.append(extracted)
+    for block in re.findall(r"```(?:json)?\s*([\s\S]*?)\s*```", stripped, re.IGNORECASE):
+        block_clean = block.strip()
+        if block_clean and block_clean not in candidates_to_try:
+            candidates_to_try.append(block_clean)
+    if stripped and stripped not in candidates_to_try:
+        candidates_to_try.append(stripped)
+
+    first_decode_error: json.JSONDecodeError | None = None
+    first_validation_error: ValidationError | None = None
+
+    for text_candidate in candidates_to_try:
+        try:
+            parsed = json.loads(text_candidate)
+            return schema_model.model_validate(parsed)
+        except json.JSONDecodeError as exc:
+            if first_decode_error is None:
+                first_decode_error = exc
+        except ValidationError as exc:
+            if first_validation_error is None:
+                first_validation_error = exc
+
+    decoder = json.JSONDecoder()
+    for idx, ch in enumerate(stripped):
+        if ch != "{":
+            continue
+        try:
+            obj, _end = decoder.raw_decode(stripped, idx)
+        except json.JSONDecodeError as exc:
+            if first_decode_error is None:
+                first_decode_error = exc
+            continue
+        if isinstance(obj, dict):
+            try:
+                return schema_model.model_validate(obj)
+            except ValidationError as exc:
+                if first_validation_error is None:
+                    first_validation_error = exc
+
+    if first_validation_error is not None:
+        raise first_validation_error
+    if first_decode_error is not None:
+        raise first_decode_error
+    raise json.JSONDecodeError("Empty JSON response", stripped, 0)
+
+
+def _preview_raw_text(raw_text: str) -> str:
+    scrubbed = _SECRET_TOKEN_RE.sub("[REDACTED]", raw_text).replace("\r", " ").replace("\n", " ")
+    return scrubbed[:120].strip()
 
 
 @dataclass(slots=True)
@@ -221,10 +283,8 @@ class ToolFreeHttpAiGateway:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + max(5.0, timeout_seconds)
         last_transient_error: DomainError | None = None
+        last_malformed_error: tuple[str, str, Exception, str | None] | None = None
         attempted_models: list[str] = []
-        raw_text = ""
-        usage = TokenUsageMetrics()
-        model_used = resolved_model
 
         for idx, candidate_model in enumerate(candidates):
             remaining = deadline - loop.time()
@@ -232,9 +292,10 @@ class ToolFreeHttpAiGateway:
                 break
             per_attempt_timeout = max(4.0, min(timeout_seconds, remaining))
             attempted_models.append(candidate_model)
+            finish_reason: str | None = None
             try:
                 if provider == "gemini":
-                    raw_text, usage = await self._call_gemini(
+                    raw_text, usage, finish_reason = await self._call_gemini(
                         model=candidate_model,
                         api_key=api_key,
                         base_url=base_url,
@@ -256,7 +317,7 @@ class ToolFreeHttpAiGateway:
                         timeout_seconds=per_attempt_timeout,
                         deadline=deadline,
                     )
-                model_used = candidate_model
+                validated = _parse_and_validate_json(raw_text, schema_model)
                 if idx > 0:
                     logger.warning(
                         "AI request succeeded with fallback model",
@@ -264,50 +325,69 @@ class ToolFreeHttpAiGateway:
                         primary_model=resolved_model,
                         fallback_model=candidate_model,
                     )
+                return GatewayJsonResult(
+                    data=validated.model_dump(mode="json"),
+                    token_usage=usage,
+                    model_used=candidate_model,
+                )
+            except (json.JSONDecodeError, ValidationError) as exc:
+                preview = _preview_raw_text(raw_text)
+                last_malformed_error = (candidate_model, preview, exc, finish_reason)
+                logger.warning(
+                    "AI provider returned malformed or non-conforming JSON",
+                    provider=provider,
+                    model=candidate_model,
+                    finish_reason=finish_reason,
+                    preview=preview,
+                )
+                if idx + 1 < len(candidates):
+                    continue
                 break
             except DomainError as exc:
-                if exc.status_code in _FALLBACK_HTTP_STATUSES and idx + 1 < len(candidates):
+                should_fallback = exc.status_code in _FALLBACK_HTTP_STATUSES or (
+                    exc.status_code == 502 and "Gemini API returned" in exc.message
+                )
+                if should_fallback and idx + 1 < len(candidates):
                     if last_transient_error is None:
                         last_transient_error = exc
                     logger.warning(
-                        "AI model unavailable after retries; trying fallback",
+                        "AI model unavailable or unusable; trying fallback",
                         provider=provider,
                         failed_model=candidate_model,
                         next_model=candidates[idx + 1],
                         status_code=exc.status_code,
                     )
                     continue
-                if last_transient_error is not None and exc.status_code in _FALLBACK_HTTP_STATUSES:
+                if last_transient_error is not None and should_fallback:
                     tried = ", ".join(attempted_models[1:])
                     raise DomainError(
                         f"{last_transient_error.message} (also tried fallback models: {tried})",
                         status_code=last_transient_error.status_code,
                     ) from exc
                 raise
-        else:
-            if last_transient_error is not None:
-                tried = ", ".join(attempted_models[1:])
-                suffix = f" (also tried fallback models: {tried})" if tried else ""
-                raise DomainError(
-                    f"{last_transient_error.message}{suffix}",
-                    status_code=last_transient_error.status_code,
-                )
 
-        cleaned_json = _extract_json_text(raw_text)
-        try:
-            parsed = json.loads(cleaned_json)
-            validated = schema_model.model_validate(parsed)
-        except (json.JSONDecodeError, ValidationError) as exc:
+        if last_malformed_error is not None:
+            bad_model, preview, parse_exc, f_reason = last_malformed_error
+            meta_parts = [f"{provider}/{bad_model}"]
+            if f_reason:
+                meta_parts.append(f"finishReason={f_reason}")
+            if preview:
+                meta_parts.append(f"preview={preview!r}")
             raise DomainError(
-                f"AI provider returned malformed or non-conforming JSON: {exc}",
+                f"AI provider ({', '.join(meta_parts)}) returned malformed or non-conforming "
+                f"JSON: {parse_exc}",
                 status_code=502,
-            ) from exc
+            ) from parse_exc
 
-        return GatewayJsonResult(
-            data=validated.model_dump(mode="json"),
-            token_usage=usage,
-            model_used=model_used,
-        )
+        if last_transient_error is not None:
+            tried = ", ".join(attempted_models[1:])
+            suffix = f" (also tried fallback models: {tried})" if tried else ""
+            raise DomainError(
+                f"{last_transient_error.message}{suffix}",
+                status_code=last_transient_error.status_code,
+            )
+
+        raise DomainError(f"{provider} API request failed", status_code=502)
 
     async def _post_json_with_retries(
         self,
@@ -374,7 +454,7 @@ class ToolFreeHttpAiGateway:
         images: list[GatewayImagePart],
         timeout_seconds: float,
         deadline: float | None = None,
-    ) -> tuple[str, TokenUsageMetrics]:
+    ) -> tuple[str, TokenUsageMetrics, str | None]:
         parts: list[dict[str, Any]] = [{"text": user_prompt}]
         for img in images:
             parts.append(
@@ -401,18 +481,55 @@ class ToolFreeHttpAiGateway:
             timeout_seconds=timeout_seconds,
             deadline=deadline,
         )
-        body = resp.json()
+        try:
+            body = resp.json()
+        except Exception as exc:
+            preview = _preview_raw_text(resp.text or "")
+            raise DomainError(
+                f"Gemini API returned non-JSON HTTP payload (preview={preview!r})",
+                status_code=502,
+            ) from exc
+
+        prompt_feedback = body.get("promptFeedback") or {}
+        if isinstance(prompt_feedback, dict) and prompt_feedback.get("blockReason"):
+            raise DomainError(
+                f"Gemini API blocked request (blockReason={prompt_feedback['blockReason']})",
+                status_code=502,
+            )
+
         candidates = body.get("candidates") or []
         if not candidates:
             raise DomainError("Gemini API returned no candidates", status_code=502)
-        text_parts = [
-            p.get("text", "")
-            for p in candidates[0].get("content", {}).get("parts", [])
-            if isinstance(p, dict) and p.get("text")
-        ]
+
+        cand0 = candidates[0] if isinstance(candidates[0], dict) else {}
+        finish_reason_raw = cand0.get("finishReason")
+        finish_reason = str(finish_reason_raw) if finish_reason_raw else None
+
+        resp_parts = cand0.get("content", {}).get("parts", []) or []
+        text_parts: list[str] = []
+        saw_thought_only = False
+        for part in resp_parts:
+            if not isinstance(part, dict) or not part.get("text"):
+                continue
+            # Gemini thinking models emit `{"thought": true, "text": "..."}` summary parts
+            # before the final answer part; skip thought prose so JSON parsing succeeds.
+            if part.get("thought") is True:
+                saw_thought_only = True
+                continue
+            text_parts.append(str(part["text"]))
+
         raw_text = "\n".join(text_parts).strip()
         if not raw_text:
-            raise DomainError("Gemini API returned empty text content", status_code=502)
+            reason_note = f" (finishReason={finish_reason})" if finish_reason else ""
+            if saw_thought_only:
+                raise DomainError(
+                    f"Gemini API returned thought reasoning without final JSON output{reason_note}",
+                    status_code=502,
+                )
+            raise DomainError(
+                f"Gemini API returned empty text content{reason_note}",
+                status_code=502,
+            )
 
         usage_meta = body.get("usageMetadata") or {}
         in_tok = int(usage_meta.get("promptTokenCount") or 0)
@@ -423,7 +540,7 @@ class ToolFreeHttpAiGateway:
             output_tokens=out_tok,
             total_tokens=tot_tok,
             estimated_cost_usd=estimate_token_cost(model, in_tok, out_tok),
-        )
+        ), finish_reason
 
     async def _call_openai_compatible(
         self,
