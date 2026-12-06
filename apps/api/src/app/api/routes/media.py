@@ -6,15 +6,18 @@ from fastapi import APIRouter, Depends, File, Form, Query, Request, Response, Up
 
 from app.api.deps import (
     AuthenticatedPrincipal,
+    enforce_heavy_rate_limit,
     get_app_settings,
     get_client_ip_hash,
     get_current_principal,
     get_db,
     get_request_id,
+    read_upload_bytes_limited,
 )
 from app.core.config import Settings
 from app.models.media import MediaAssetPublic, ScreenshotStage
 from app.services.media_service import (
+    MAX_UPLOAD_BYTES,
     delete_media_asset,
     get_media_bytes,
     list_media_assets,
@@ -41,12 +44,16 @@ async def post_upload_screenshot(
     strategy_id: str | None = Form(default=None),
     timeframe: str = Form(default=""),
     caption: str = Form(default=""),
-    principal: AuthenticatedPrincipal = Depends(get_current_principal),
+    principal: AuthenticatedPrincipal = Depends(enforce_heavy_rate_limit("media_upload")),
     settings: Settings = Depends(get_app_settings),
     db: Any = Depends(get_db),
     storage: ObjectStorageProtocol = Depends(get_object_storage),
 ) -> MediaAssetPublic:
-    raw_bytes = await file.read()
+    raw_bytes = await read_upload_bytes_limited(
+        file,
+        max_bytes=MAX_UPLOAD_BYTES,
+        error_message="Screenshot exceeds 10 MB limit",
+    )
     return await upload_screenshot(
         db,
         storage,

@@ -12,6 +12,7 @@ from app.api.deps import (
     get_app_settings,
     get_current_principal,
     get_db,
+    read_upload_bytes_limited,
 )
 from app.core.config import Settings
 from app.models.replay import (
@@ -22,7 +23,6 @@ from app.models.replay import (
     ReplaySimulateRequest,
     ReplaySimulationResponse,
 )
-from app.services.account_service import DomainError
 from app.services.replay_service import (
     fetch_exness_candles_for_trade,
     import_candles_csv,
@@ -55,9 +55,11 @@ async def upload_candles_csv(
     principal: AuthenticatedPrincipal = Depends(get_current_principal),
     db: Any = Depends(get_db),
 ) -> CandleImportResponse:
-    raw = await file.read()
-    if len(raw) > _MAX_CANDLE_CSV_BYTES:
-        raise DomainError("OHLC CSV exceeds 10 MB size limit", status_code=413)
+    raw = await read_upload_bytes_limited(
+        file,
+        max_bytes=_MAX_CANDLE_CSV_BYTES,
+        error_message="OHLC CSV exceeds 10 MB size limit",
+    )
     return await import_candles_csv(
         db,
         user_id=principal.user_id,

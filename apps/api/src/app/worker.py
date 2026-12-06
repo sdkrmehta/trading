@@ -22,7 +22,11 @@ from app.db.indexes import ensure_indexes
 from app.db.mongo import MongoManager
 from app.services.backup_service import create_encrypted_user_backup
 from app.services.fx_service import sync_frankfurter_rates
-from app.services.media_storage import ObjectStorageProtocol, build_object_storage
+from app.services.media_storage import (
+    CloudinaryMediaStorage,
+    ObjectStorageProtocol,
+    build_object_storage,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -203,6 +207,32 @@ async def fail_job(
     return True
 
 
+async def _fetch_all_matching(
+    db: Any,
+    collection: str,
+    query: dict[str, Any],
+    *,
+    batch_size: int = 500,
+) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    offset = 0
+    while True:
+        batch = (
+            await db[collection]
+            .find(query)
+            .skip(offset)
+            .limit(batch_size)
+            .to_list(length=batch_size)
+        )
+        if not batch:
+            break
+        rows.extend(batch)
+        if len(batch) < batch_size:
+            break
+        offset += len(batch)
+    return rows
+
+
 async def _execute_claimed_maintenance_job(
     db: Any,
     settings: Settings,
@@ -222,6 +252,7 @@ async def _execute_claimed_maintenance_job(
         "exness_accounts_synced": 0,
         "exness_errors": [],
         "backups_written": 0,
+        "backups_skipped": 0,
         "backup_errors": [],
     }
 
@@ -233,9 +264,11 @@ async def _execute_claimed_maintenance_job(
             summary["fx_error"] = str(exc)
             logger.warning("Scheduled FX sync failed", error=str(exc), worker_id=worker_id)
 
-        accounts = await db["broker_accounts"].find(
-            {"broker": "exness", "status": "active"}
-        ).to_list(length=200)
+        accounts = await _fetch_all_matching(
+            db,
+            "broker_accounts",
+            {"broker": "exness", "status": "active"},
+        )
         for acct in accounts:
             if acct.get("credential_mode", "none") == "none":
                 continue
@@ -260,29 +293,48 @@ async def _execute_claimed_maintenance_job(
                     worker_id=worker_id,
                 )
 
-        users = await db["users"].find({}).to_list(length=50)
-        date_key = now_utc.strftime("%Y-%m-%d")
-        fernet_key = settings.credentials_encryption_key.get_secret_value()
-        for user in users:
-            uid = user["_id"]
-            try:
-                encrypted_bytes, sha256_hex = await create_encrypted_user_backup(
-                    db,
-                    user_id=uid,
-                    fernet_key=fernet_key,
-                )
-                object_key = f"backups/{uid}/{date_key}-{sha256_hex[:12]}.json.gz.enc"
-                await storage.put_bytes(object_key, encrypted_bytes, "application/octet-stream")
-                summary["backups_written"] += 1
-            except Exception as exc:
-                err_text = f"{uid}: {exc}"
-                summary["backup_errors"].append(err_text)
-                logger.warning(
-                    "Scheduled encrypted backup failed",
-                    user_id=str(uid),
-                    error=str(exc),
-                    worker_id=worker_id,
-                )
+        if isinstance(storage, CloudinaryMediaStorage) and not settings.cloudinary_configured:
+            logger.info(
+                "Skipping scheduled encrypted backups because Cloudinary is not configured",
+                worker_id=worker_id,
+            )
+            users = await _fetch_all_matching(db, "users", {})
+            summary["backups_skipped"] = len(users)
+        else:
+            users = await _fetch_all_matching(db, "users", {})
+            date_key = now_utc.strftime("%Y-%m-%d")
+            fernet_key = settings.credentials_encryption_key.get_secret_value()
+            for user in users:
+                uid = user["_id"]
+                try:
+                    encrypted_bytes, sha256_hex = await create_encrypted_user_backup(
+                        db,
+                        user_id=uid,
+                        fernet_key=fernet_key,
+                    )
+                    object_key = f"backups/{uid}/{date_key}-{sha256_hex[:12]}.json.gz.enc"
+                    await storage.put_bytes(object_key, encrypted_bytes, "application/octet-stream")
+                    summary["backups_written"] += 1
+                except Exception as exc:
+                    err_text = f"{uid}: {exc}"
+                    summary["backup_errors"].append(err_text)
+                    logger.warning(
+                        "Scheduled encrypted backup failed",
+                        user_id=str(uid),
+                        error=str(exc),
+                        worker_id=worker_id,
+                    )
+
+        step_failures: list[str] = []
+        if summary.get("fx_error"):
+            step_failures.append(f"fx: {summary['fx_error']}")
+        if summary["exness_errors"]:
+            step_failures.append(f"exness: {'; '.join(summary['exness_errors'])}")
+        if summary["backup_errors"]:
+            step_failures.append(f"backup: {'; '.join(summary['backup_errors'])}")
+
+        if step_failures and retry_on_error:
+            raise RuntimeError("; ".join(step_failures))
 
         await complete_job(db, job_id=claimed["_id"], result_summary=summary)
         return summary

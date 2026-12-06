@@ -10,6 +10,7 @@ import {
   getAuditLogs,
   getReadiness,
   listFxRates,
+  restoreEncryptedBackup,
   syncFxRates,
   testAiConnection,
   updateAiSettings,
@@ -21,6 +22,7 @@ import type {
   AiProviderName,
   AiSettings,
   AuditLogItem,
+  BackupRestoreResult,
   BackupVerificationResult,
   FxRate,
   ReadinessStatus,
@@ -70,10 +72,13 @@ function SettingsContent({
   const [fxMessage, setFxMessage] = useState<string | null>(null);
   const [fxError, setFxError] = useState<string | null>(null);
 
-  // Phase 7 Encrypted Backup Verification
+  // Phase 7 Encrypted Backup Verification & Restore
   const [backupVerifyResult, setBackupVerifyResult] = useState<BackupVerificationResult | null>(null);
   const [backupVerifyError, setBackupVerifyError] = useState<string | null>(null);
   const [backupVerifying, setBackupVerifying] = useState(false);
+  const [backupRestoreResult, setBackupRestoreResult] = useState<BackupRestoreResult | null>(null);
+  const [backupRestoreError, setBackupRestoreError] = useState<string | null>(null);
+  const [backupRestoring, setBackupRestoring] = useState(false);
 
   const loadDiagnostics = async () => {
     try {
@@ -113,6 +118,7 @@ function SettingsContent({
         base_currency: fxBase.trim().toUpperCase(),
         quote_currency: fxQuote.trim().toUpperCase(),
         rate: fxRateInput.trim(),
+        rate_time: new Date().toISOString(),
         source: "manual",
       });
       setFxRateInput("");
@@ -155,6 +161,24 @@ function SettingsContent({
       );
     } finally {
       setBackupVerifying(false);
+    }
+  };
+
+  const handleRestoreBackupFile = async (file: File | undefined) => {
+    if (!file) return;
+    setBackupRestoring(true);
+    setBackupRestoreError(null);
+    setBackupRestoreResult(null);
+    try {
+      const res = await restoreEncryptedBackup(file);
+      setBackupRestoreResult(res);
+      await loadDiagnostics();
+    } catch (err) {
+      setBackupRestoreError(
+        err instanceof ApiError ? err.message : "Failed to restore backup archive"
+      );
+    } finally {
+      setBackupRestoring(false);
     }
   };
 
@@ -664,6 +688,17 @@ function SettingsContent({
               onChange={(e) => void handleVerifyBackupFile(e.target.files?.[0])}
             />
           </label>
+          <label className="inline-flex cursor-pointer items-center gap-2 rounded border border-accent/40 bg-accent/10 px-3 py-1.5 font-medium text-accent hover:bg-accent/20">
+            <span>
+              {backupRestoring ? "Restoring..." : "Restore .enc Archive (Merge Missing)"}
+            </span>
+            <input
+              type="file"
+              accept=".enc,application/octet-stream"
+              className="hidden"
+              onChange={(e) => void handleRestoreBackupFile(e.target.files?.[0])}
+            />
+          </label>
         </div>
         {backupVerifyError && (
           <div role="alert" className="rounded border border-loss/40 bg-loss/10 px-3 py-2 text-xs text-loss">
@@ -676,6 +711,18 @@ function SettingsContent({
             {backupVerifyResult.sha256_plaintext.slice(0, 16)}... &middot; Trades:{" "}
             {backupVerifyResult.collection_counts.positions_roundtrips ?? 0} &middot; Candles:{" "}
             {backupVerifyResult.collection_counts.market_candles ?? 0}
+          </div>
+        )}
+        {backupRestoreError && (
+          <div role="alert" className="rounded border border-loss/40 bg-loss/10 px-3 py-2 text-xs text-loss">
+            {backupRestoreError}
+          </div>
+        )}
+        {backupRestoreResult && (
+          <div className="rounded border border-gain/40 bg-gain/10 px-3 py-2 font-mono text-xs text-gain">
+            RESTORED v{backupRestoreResult.export_version} &middot; Inserted Trades:{" "}
+            {backupRestoreResult.restored_counts.positions_roundtrips ?? 0} &middot; Skipped Existing:{" "}
+            {Object.values(backupRestoreResult.skipped_existing_counts).reduce((a, b) => a + b, 0)}
           </div>
         )}
       </section>

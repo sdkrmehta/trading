@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
 
 from bson import ObjectId
 from pymongo.errors import DuplicateKeyError
@@ -10,6 +11,8 @@ from pymongo.errors import DuplicateKeyError
 from app.core.decimal_utils import decimal_to_str, to_decimal, to_decimal128
 from app.models.plan import ChecklistResponseItem
 from app.models.trade import (
+    BulkTradeUpdateRequest,
+    BulkTradeUpdateResponse,
     ExecutionInput,
     ExecutionPublic,
     ManualTradeCreateRequest,
@@ -26,7 +29,11 @@ from app.models.trade import (
 )
 from app.services.account_service import DomainError, get_user_account, parse_oid
 from app.services.audit_service import record_audit_event
-from app.services.fx_service import compute_excursion_metrics
+from app.services.fx_service import (
+    compute_excursion_metrics,
+    load_fx_resolver,
+    resolve_quote_to_account_rate,
+)
 from app.services.instrument_service import get_instrument_for_user
 from app.services.ledger_engine import (
     CALCULATION_VERSION,
@@ -246,6 +253,200 @@ def _roundtrip_fields_from_reconstructed(
     }
 
 
+def _optional_decimal(doc: Mapping[str, Any] | None, key: str) -> Decimal | None:
+    if doc is None or doc.get(key) is None:
+        return None
+    return to_decimal(doc[key])
+
+
+async def reconstruct_for_instrument(
+    db: Any,
+    *,
+    user_id: ObjectId,
+    account: Mapping[str, Any],
+    instrument: Mapping[str, Any],
+    executions: Sequence[Mapping[str, Any]],
+) -> tuple[list[ReconstructedRoundTrip], Decimal]:
+    """Reconstruct round trips using per-trade timestamp FX conversion & asset calc mode."""
+    quote_ccy = str(instrument.get("quote_currency") or "").strip().upper()
+    acct_ccy = str(account.get("account_currency") or "").strip().upper()
+    need_fx = bool(quote_ccy and acct_ccy and quote_ccy != acct_ccy)
+    fx_resolver = await load_fx_resolver(db, user_id=user_id) if need_fx else None
+
+    def _resolve_rate(at_utc: datetime) -> Decimal | None:
+        if not need_fx or fx_resolver is None:
+            return Decimal("1")
+        rate, _src, _ts = fx_resolver.resolve_rate(
+            from_currency=quote_ccy,
+            to_currency=acct_ccy,
+            at_utc=at_utc,
+        )
+        return rate
+
+    latest_time = max(
+        (ex["event_time"] for ex in executions if ex.get("event_time") is not None),
+        default=datetime.now(UTC),
+    )
+    q_rate = _resolve_rate(latest_time)
+    contract_size = to_decimal(instrument["contract_size"])
+    profit_mode = instrument.get("profit_calc_mode", "cfd")
+    rts = reconstruct_roundtrips(
+        executions,
+        contract_size=contract_size,
+        accounting_mode=account["accounting_mode"],
+        cost_basis_method=account["cost_basis_method"],
+        profit_calc_mode=profit_mode,
+        quote_to_account_rate=q_rate,
+        quote_currency=instrument.get("quote_currency"),
+        base_currency=instrument.get("base_currency"),
+        account_currency=account.get("account_currency"),
+        resolve_quote_rate=_resolve_rate,
+    )
+    return rts, (q_rate if q_rate is not None else Decimal("1"))
+
+
+def build_reconstructed_roundtrip_doc(
+    *,
+    user_id: ObjectId,
+    account: Mapping[str, Any],
+    instrument: Mapping[str, Any],
+    contract_size: Decimal,
+    rt: ReconstructedRoundTrip,
+    provenance: Literal["manual", "csv", "broker"],
+    prev: Mapping[str, Any] | None,
+    now: datetime,
+    import_batch_id: ObjectId | None = None,
+    quote_to_account_rate: Decimal = Decimal("1"),
+) -> dict[str, Any]:
+    """Build a persisted round-trip document preserving user annotations, excursions & groups."""
+    prev_risk = _optional_decimal(prev, "initial_planned_risk")
+    metrics_fields = _roundtrip_fields_from_reconstructed(
+        rt,
+        initial_planned_risk=prev_risk,
+    )
+    eff_q_rate = (
+        rt.quote_to_account_rate if rt.quote_to_account_rate is not None else quote_to_account_rate
+    )
+    if (
+        rt.quote_to_account_rate is None
+        and instrument.get("profit_calc_mode") == "forex"
+        and str(instrument.get("base_currency") or "").upper()
+        == str(account.get("account_currency") or "").upper()
+        and str(instrument.get("quote_currency") or "").upper()
+        != str(account.get("account_currency") or "").upper()
+        and (rt.avg_exit_price or rt.avg_entry_price) > 0
+    ):
+        eff_q_rate = Decimal("1") / (rt.avg_exit_price or rt.avg_entry_price)
+
+    prev_mae_price = _optional_decimal(prev, "mae_price")
+    prev_mfe_price = _optional_decimal(prev, "mfe_price")
+    prev_mae_amt = _optional_decimal(prev, "mae_amount")
+    prev_mfe_amt = _optional_decimal(prev, "mfe_amount")
+    if (
+        prev_mae_price is not None
+        or prev_mfe_price is not None
+        or prev_mae_amt is not None
+        or prev_mfe_amt is not None
+    ):
+        c_mae, c_mfe, c_mae_r, c_mfe_r = compute_excursion_metrics(
+            direction=rt.direction,
+            avg_entry_price=rt.avg_entry_price,
+            total_exit_qty=rt.total_exit_qty,
+            contract_size=contract_size,
+            initial_planned_risk=prev_risk,
+            mae_price=prev_mae_price,
+            mfe_price=prev_mfe_price,
+            mae_amount=prev_mae_amt if prev_mae_price is None else None,
+            mfe_amount=prev_mfe_amt if prev_mfe_price is None else None,
+            quote_to_account_rate=eff_q_rate,
+        )
+    else:
+        c_mae, c_mfe, c_mae_r, c_mfe_r = None, None, None, None
+
+    doc: dict[str, Any] = {
+        "_id": prev["_id"] if prev else ObjectId(),
+        "user_id": user_id,
+        "account_id": account["_id"],
+        "instrument_id": instrument["_id"],
+        "symbol": instrument["canonical_symbol"],
+        "asset_class": instrument["asset_class"],
+        "accounting_mode": account["accounting_mode"],
+        "cost_basis_method": account["cost_basis_method"],
+        **metrics_fields,
+        "planned_stop": prev.get("planned_stop") if prev else None,
+        "planned_target": prev.get("planned_target") if prev else None,
+        "initial_planned_risk": prev.get("initial_planned_risk") if prev else None,
+        "mae_price": prev.get("mae_price") if prev else None,
+        "mfe_price": prev.get("mfe_price") if prev else None,
+        "mae_amount": to_decimal128(c_mae) if c_mae is not None else None,
+        "mfe_amount": to_decimal128(c_mfe) if c_mfe is not None else None,
+        "mae_r": to_decimal128(c_mae_r) if c_mae_r is not None else None,
+        "mfe_r": to_decimal128(c_mfe_r) if c_mfe_r is not None else None,
+        "strategy_group_id": prev.get("strategy_group_id") if prev else None,
+        "strategy_group_name": prev.get("strategy_group_name") if prev else None,
+        "strategy_group_type": prev.get("strategy_group_type") if prev else None,
+        "currency": account["account_currency"],
+        "provenance": provenance,
+        "has_user_overrides": bool(prev.get("has_user_overrides", False)) if prev else False,
+        "trade_plan_id": prev.get("trade_plan_id") if prev else None,
+        "strategy_id": prev.get("strategy_id") if prev else None,
+        "strategy_version": prev.get("strategy_version") if prev else None,
+        "setup": prev.get("setup", "") if prev else "",
+        "timeframe": prev.get("timeframe", "") if prev else "",
+        "notes": prev.get("notes", "") if prev else "",
+        "tags": prev.get("tags", []) if prev else [],
+        "checklist_responses": prev.get("checklist_responses", []) if prev else [],
+        "psychology": prev.get("psychology") if prev else PsychologyReport().model_dump(),
+        "post_trade_review": (
+            prev.get("post_trade_review") if prev else PostTradeReview().model_dump()
+        ),
+        "in_trade_comments": prev.get("in_trade_comments", []) if prev else [],
+        "screenshot_count": int(prev.get("screenshot_count", 0)) if prev else 0,
+        "created_at": prev["created_at"] if prev else now,
+        "updated_at": now,
+    }
+    if import_batch_id is not None or (prev and prev.get("import_batch_id") is not None):
+        existing_batch = prev.get("import_batch_id") if prev else None
+        doc["import_batch_id"] = (
+            existing_batch if existing_batch is not None else import_batch_id
+        )
+    return doc
+
+
+async def _find_linked_strategy_groups(
+    db: Any,
+    *,
+    user_id: ObjectId,
+    trade_ids: Sequence[ObjectId],
+) -> list[dict[str, Any]]:
+    target_set = set(trade_ids)
+    if not target_set:
+        return []
+    groups = await db["strategy_groups"].find({"user_id": user_id}).to_list(length=500)
+    return [g for g in groups if any(tid in target_set for tid in g.get("trade_ids", []))]
+
+
+async def refresh_strategy_groups_for_trades(
+    db: Any,
+    *,
+    user_id: ObjectId,
+    trade_ids: Sequence[ObjectId],
+    now: datetime,
+) -> None:
+    """Recompute combined_net_pnl on any strategy_groups referencing `trade_ids`."""
+    groups = await _find_linked_strategy_groups(db, user_id=user_id, trade_ids=trade_ids)
+    for grp in groups:
+        leg_ids = list(grp.get("trade_ids", []))
+        legs = await db["positions_roundtrips"].find(
+            {"_id": {"$in": leg_ids}, "user_id": user_id}
+        ).to_list(length=50)
+        combined = sum((to_decimal(leg["net_pnl"]) for leg in legs), Decimal("0"))
+        await db["strategy_groups"].update_one(
+            {"_id": grp["_id"], "user_id": user_id},
+            {"$set": {"combined_net_pnl": to_decimal128(combined), "updated_at": now}},
+        )
+
+
 def _synthesize_quick_executions(payload: ManualTradeCreateRequest) -> list[ExecutionInput]:
     if payload.direction is None or payload.qty is None or payload.entry_price is None:
         raise DomainError(
@@ -346,12 +547,42 @@ async def create_manual_trade(
         position_key=pos_key,
     )
 
+    existing_open_rts: list[dict[str, Any]] = []
+    prior_execs: list[dict[str, Any]] = []
+    if account["accounting_mode"] == "netting":
+        existing_open_rts = (
+            await db["positions_roundtrips"]
+            .find(
+                {
+                    "user_id": user_id,
+                    "account_id": account["_id"],
+                    "instrument_id": instrument["_id"],
+                    "provenance": "manual",
+                    "status": "open",
+                }
+            )
+            .sort("open_time", 1)
+            .to_list(length=50)
+        )
+        if existing_open_rts:
+            prior_exec_ids = [
+                eid for open_rt in existing_open_rts for eid in open_rt.get("execution_ids", [])
+            ]
+            if prior_exec_ids:
+                prior_execs = (
+                    await db["executions"]
+                    .find({"_id": {"$in": prior_exec_ids}, "user_id": user_id})
+                    .to_list(length=500)
+                )
+
+    all_execs_for_calc = [*prior_execs, *exec_docs]
     try:
-        reconstructed = reconstruct_roundtrips(
-            exec_docs,
-            contract_size=to_decimal(instrument["contract_size"]),
-            accounting_mode=account["accounting_mode"],
-            cost_basis_method=account["cost_basis_method"],
+        reconstructed, _fx_rate = await reconstruct_for_instrument(
+            db,
+            user_id=user_id,
+            account=account,
+            instrument=instrument,
+            executions=all_execs_for_calc,
         )
     except ValueError as exc:
         raise DomainError(str(exc), status_code=422) from exc
@@ -371,11 +602,58 @@ async def create_manual_trade(
 
     now = datetime.now(UTC)
     created_docs: list[dict[str, Any]] = []
-    for idx, rt in enumerate(reconstructed):
-        rt_id = trade_oid if idx == 0 else ObjectId()
+
+    if existing_open_rts:
+        anchor = existing_open_rts[0]
+        anchor_id = anchor["_id"]
+        anchor_risk = (
+            payload.initial_planned_risk
+            if payload.initial_planned_risk is not None
+            else _optional_decimal(anchor, "initial_planned_risk")
+        )
+        first_fields = _roundtrip_fields_from_reconstructed(
+            reconstructed[0],
+            initial_planned_risk=anchor_risk,
+        )
+        update_set: dict[str, Any] = {**first_fields, "updated_at": now}
+        if payload.planned_stop is not None:
+            update_set["planned_stop"] = to_decimal128(payload.planned_stop)
+        if payload.planned_target is not None:
+            update_set["planned_target"] = to_decimal128(payload.planned_target)
+        if payload.initial_planned_risk is not None:
+            update_set["initial_planned_risk"] = to_decimal128(payload.initial_planned_risk)
+        if clean_tags:
+            merged_tags = [*anchor.get("tags", []), *(t.model_dump() for t in clean_tags)]
+            update_set["tags"] = merged_tags
+        if payload.notes.strip():
+            existing_notes = str(anchor.get("notes", "")).strip()
+            new_notes = payload.notes.strip()
+            update_set["notes"] = (
+                f"{existing_notes}\n{new_notes}" if existing_notes else new_notes
+            )
+        await db["positions_roundtrips"].update_one(
+            {"_id": anchor_id, "user_id": user_id},
+            {"$set": update_set},
+        )
+        updated_anchor = await db["positions_roundtrips"].find_one(
+            {"_id": anchor_id, "user_id": user_id}
+        )
+        if updated_anchor is not None:
+            created_docs.append(updated_anchor)
+        for extra_open in existing_open_rts[1:]:
+            await db["positions_roundtrips"].delete_one(
+                {"_id": extra_open["_id"], "user_id": user_id}
+            )
+        remaining_rts = reconstructed[1:]
+    else:
+        remaining_rts = reconstructed
+
+    for idx, rt in enumerate(remaining_rts):
+        is_first_new = not existing_open_rts and idx == 0
+        rt_id = trade_oid if is_first_new else ObjectId()
         metrics_fields = _roundtrip_fields_from_reconstructed(
             rt,
-            initial_planned_risk=payload.initial_planned_risk,
+            initial_planned_risk=payload.initial_planned_risk if is_first_new else None,
         )
         rt_doc: dict[str, Any] = {
             "_id": rt_id,
@@ -388,27 +666,29 @@ async def create_manual_trade(
             "cost_basis_method": account["cost_basis_method"],
             **metrics_fields,
             "planned_stop": (
-                to_decimal128(payload.planned_stop) if payload.planned_stop is not None else None
+                to_decimal128(payload.planned_stop)
+                if is_first_new and payload.planned_stop is not None
+                else None
             ),
             "planned_target": (
                 to_decimal128(payload.planned_target)
-                if payload.planned_target is not None
+                if is_first_new and payload.planned_target is not None
                 else None
             ),
             "initial_planned_risk": (
                 to_decimal128(payload.initial_planned_risk)
-                if payload.initial_planned_risk is not None
+                if is_first_new and payload.initial_planned_risk is not None
                 else None
             ),
             "currency": account["account_currency"],
             "provenance": "manual",
             "has_user_overrides": False,
-            "trade_plan_id": plan_oid if idx == 0 else None,
+            "trade_plan_id": plan_oid if is_first_new else None,
             "strategy_id": strategy_oid,
             "strategy_version": strategy_version,
             "setup": payload.setup.strip(),
             "timeframe": payload.timeframe.strip(),
-            "notes": payload.notes.strip() if idx == 0 else "",
+            "notes": payload.notes.strip() if is_first_new else "",
             "tags": [t.model_dump() for t in clean_tags],
             "checklist_responses": [c.model_dump() for c in payload.checklist_responses],
             "psychology": PsychologyReport().model_dump(),
@@ -553,6 +833,7 @@ async def update_trade(
             updates[text_field] = val.strip()
             changed_fields.append(text_field)
 
+    fields_set = payload.model_fields_set
     for dec_field in (
         "planned_stop",
         "planned_target",
@@ -562,34 +843,56 @@ async def update_trade(
         "mae_amount",
         "mfe_amount",
     ):
-        val = getattr(payload, dec_field)
-        if val is not None:
-            updates[dec_field] = to_decimal128(val)
+        if dec_field in fields_set:
+            val = getattr(payload, dec_field)
+            updates[dec_field] = to_decimal128(val) if val is not None else None
             changed_fields.append(dec_field)
 
     if any(
         k in changed_fields
         for k in ("initial_planned_risk", "mae_price", "mfe_price", "mae_amount", "mfe_amount")
     ):
-        eff_risk = payload.initial_planned_risk or (
-            to_decimal(existing["initial_planned_risk"])
-            if existing.get("initial_planned_risk") is not None
-            else None
+        eff_risk = (
+            payload.initial_planned_risk
+            if "initial_planned_risk" in fields_set
+            else _optional_decimal(existing, "initial_planned_risk")
         )
-        eff_mae_price = payload.mae_price or (
-            to_decimal(existing["mae_price"]) if existing.get("mae_price") is not None else None
+        eff_mae_price = (
+            payload.mae_price
+            if "mae_price" in fields_set
+            else _optional_decimal(existing, "mae_price")
         )
-        eff_mfe_price = payload.mfe_price or (
-            to_decimal(existing["mfe_price"]) if existing.get("mfe_price") is not None else None
+        eff_mfe_price = (
+            payload.mfe_price
+            if "mfe_price" in fields_set
+            else _optional_decimal(existing, "mfe_price")
         )
-        eff_mae_amt = payload.mae_amount or (
-            to_decimal(existing["mae_amount"]) if existing.get("mae_amount") is not None else None
-        )
-        eff_mfe_amt = payload.mfe_amount or (
-            to_decimal(existing["mfe_amount"]) if existing.get("mfe_amount") is not None else None
-        )
+        if "mae_amount" in fields_set:
+            eff_mae_amt = payload.mae_amount
+        elif "mae_price" in fields_set:
+            eff_mae_amt = None
+        else:
+            eff_mae_amt = _optional_decimal(existing, "mae_amount")
+
+        if "mfe_amount" in fields_set:
+            eff_mfe_amt = payload.mfe_amount
+        elif "mfe_price" in fields_set:
+            eff_mfe_amt = None
+        else:
+            eff_mfe_amt = _optional_decimal(existing, "mfe_amount")
+
         instr = await get_instrument_for_user(
             db, user_id=user_id, instrument_id=str(existing["instrument_id"])
+        )
+        acct_doc = await get_user_account(
+            db, user_id=user_id, account_id=str(existing["account_id"])
+        )
+        q_rate = await resolve_quote_to_account_rate(
+            db,
+            user_id=user_id,
+            instrument=instr,
+            account=acct_doc,
+            at_utc=existing.get("close_time") or existing["open_time"],
         )
         c_mae, c_mfe, c_mae_r, c_mfe_r = compute_excursion_metrics(
             direction=str(existing["direction"]),
@@ -601,13 +904,14 @@ async def update_trade(
             mfe_price=eff_mfe_price,
             mae_amount=eff_mae_amt,
             mfe_amount=eff_mfe_amt,
+            quote_to_account_rate=q_rate if q_rate is not None else Decimal("1"),
         )
         updates["mae_amount"] = to_decimal128(c_mae) if c_mae is not None else None
         updates["mfe_amount"] = to_decimal128(c_mfe) if c_mfe is not None else None
         updates["mae_r"] = to_decimal128(c_mae_r) if c_mae_r is not None else None
         updates["mfe_r"] = to_decimal128(c_mfe_r) if c_mfe_r is not None else None
 
-    if payload.initial_planned_risk is not None:
+    if "initial_planned_risk" in fields_set:
         r_mult = compute_r_multiple(
             net_pnl=to_decimal(existing["net_pnl"]),
             initial_planned_risk=payload.initial_planned_risk,
@@ -708,11 +1012,12 @@ async def add_execution_to_manual_trade(
     all_execs = [*prior_execs, *new_exec_docs]
 
     try:
-        reconstructed = reconstruct_roundtrips(
-            all_execs,
-            contract_size=to_decimal(instrument["contract_size"]),
-            accounting_mode=account["accounting_mode"],
-            cost_basis_method=account["cost_basis_method"],
+        reconstructed, _fx_rate = await reconstruct_for_instrument(
+            db,
+            user_id=user_id,
+            account=account,
+            instrument=instrument,
+            executions=all_execs,
         )
     except ValueError as exc:
         raise DomainError(str(exc), status_code=422) from exc
@@ -734,6 +1039,12 @@ async def add_execution_to_manual_trade(
     await db["positions_roundtrips"].update_one(
         {"_id": oid, "user_id": user_id},
         {"$set": first_fields},
+    )
+    await refresh_strategy_groups_for_trades(
+        db,
+        user_id=user_id,
+        trade_ids=[oid],
+        now=now,
     )
 
     for extra_rt in reconstructed[1:]:
@@ -827,6 +1138,71 @@ async def add_in_trade_comment(
     return roundtrip_doc_to_public(updated)
 
 
+async def cleanup_removed_trade_references(
+    db: Any,
+    *,
+    user_id: ObjectId,
+    trade_ids: Sequence[ObjectId],
+    now: datetime,
+) -> None:
+    """Clean up strategy groups, trade plans, and media links for deleted round trips."""
+    unique_ids = list(dict.fromkeys(trade_ids))
+    if not unique_ids:
+        return
+    removed_set = set(unique_ids)
+
+    linked_groups = await _find_linked_strategy_groups(db, user_id=user_id, trade_ids=unique_ids)
+    for grp in linked_groups:
+        remaining_ids = [tid for tid in grp.get("trade_ids", []) if tid not in removed_set]
+        if len(remaining_ids) < 2:
+            for rem_tid in remaining_ids:
+                await db["positions_roundtrips"].update_one(
+                    {"_id": rem_tid, "user_id": user_id},
+                    {
+                        "$set": {
+                            "strategy_group_id": None,
+                            "strategy_group_name": None,
+                            "strategy_group_type": None,
+                            "updated_at": now,
+                        }
+                    },
+                )
+            await db["strategy_groups"].delete_one({"_id": grp["_id"], "user_id": user_id})
+        else:
+            rem_legs = await db["positions_roundtrips"].find(
+                {"_id": {"$in": remaining_ids}, "user_id": user_id}
+            ).to_list(length=50)
+            combined = sum((to_decimal(leg["net_pnl"]) for leg in rem_legs), Decimal("0"))
+            await db["strategy_groups"].update_one(
+                {"_id": grp["_id"], "user_id": user_id},
+                {
+                    "$set": {
+                        "trade_ids": remaining_ids,
+                        "combined_net_pnl": to_decimal128(combined),
+                        "updated_at": now,
+                    }
+                },
+            )
+
+    linked_plans = await db["trade_plans"].find(
+        {"user_id": user_id, "trade_id": {"$in": unique_ids}}
+    ).to_list(length=500)
+    for plan in linked_plans:
+        await db["trade_plans"].update_one(
+            {"_id": plan["_id"], "user_id": user_id},
+            {"$set": {"trade_id": None, "updated_at": now}},
+        )
+
+    linked_media = await db["media_assets"].find(
+        {"user_id": user_id, "trade_id": {"$in": unique_ids}}
+    ).to_list(length=1000)
+    for asset in linked_media:
+        await db["media_assets"].update_one(
+            {"_id": asset["_id"], "user_id": user_id},
+            {"$set": {"trade_id": None, "updated_at": now}},
+        )
+
+
 async def delete_manual_trade(
     db: Any,
     *,
@@ -845,6 +1221,9 @@ async def delete_manual_trade(
     await db["positions_roundtrips"].delete_one({"_id": oid, "user_id": user_id})
     for ex_id in existing.get("execution_ids", []):
         await db["executions"].delete_one({"_id": ex_id, "user_id": user_id})
+
+    now = datetime.now(UTC)
+    await cleanup_removed_trade_references(db, user_id=user_id, trade_ids=[oid], now=now)
 
     await record_audit_event(
         db,
@@ -992,3 +1371,90 @@ async def delete_strategy_group(
         request_id=request_id,
         ip_hash=ip_hash,
     )
+
+
+async def bulk_update_trades(
+    db: Any,
+    *,
+    user_id: ObjectId,
+    payload: BulkTradeUpdateRequest,
+    request_id: str | None,
+    ip_hash: str | None,
+) -> BulkTradeUpdateResponse:
+    """Apply bulk strategy, setup, timeframe, or tag updates to selected user trades."""
+    unique_ids = list(dict.fromkeys(payload.trade_ids))
+    oids = [parse_oid(tid, "trade_id") for tid in unique_ids]
+    trades = await db["positions_roundtrips"].find(
+        {"_id": {"$in": oids}, "user_id": user_id}
+    ).to_list(length=250)
+    if len(trades) != len(oids):
+        raise DomainError("One or more selected trades were not found", status_code=404)
+
+    fields_set = payload.model_fields_set
+    strategy_oid: ObjectId | None = None
+    strategy_version: int | None = None
+    has_strategy_update = False
+    if "strategy_id" in fields_set:
+        has_strategy_update = True
+        if payload.strategy_id:
+            strat = await get_user_strategy(db, user_id=user_id, strategy_id=payload.strategy_id)
+            strategy_oid = strat["_id"]
+            strategy_version = int(strat["version"])
+
+    clean_add_tags = [
+        TradeTagItem(tag_type=t.tag_type, value=t.value.strip(), source=t.source)
+        for t in payload.add_tags
+        if t.value.strip()
+    ]
+    if clean_add_tags:
+        await _upsert_tag_definitions(db, user_id=user_id, tags=clean_add_tags)
+    remove_values = {v.strip().lower() for v in payload.remove_tag_values if v.strip()}
+
+    now = datetime.now(UTC)
+    updated_count = 0
+    for trade in trades:
+        updates: dict[str, Any] = {}
+        if has_strategy_update:
+            updates["strategy_id"] = strategy_oid
+            updates["strategy_version"] = strategy_version
+        if "setup" in fields_set and payload.setup is not None:
+            updates["setup"] = payload.setup.strip()
+        if "timeframe" in fields_set and payload.timeframe is not None:
+            updates["timeframe"] = payload.timeframe.strip()
+
+        if clean_add_tags or remove_values:
+            existing_tags = [
+                dict(t)
+                for t in trade.get("tags", [])
+                if str(t.get("value", "")).strip().lower() not in remove_values
+            ]
+            seen = {
+                (str(t.get("tag_type", "")), str(t.get("value", "")).strip().lower())
+                for t in existing_tags
+            }
+            for tag in clean_add_tags:
+                key = (tag.tag_type, tag.value.lower())
+                if key not in seen:
+                    seen.add(key)
+                    existing_tags.append(tag.model_dump())
+            updates["tags"] = existing_tags
+
+        if updates:
+            updates["updated_at"] = now
+            await db["positions_roundtrips"].update_one(
+                {"_id": trade["_id"], "user_id": user_id},
+                {"$set": updates},
+            )
+            updated_count += 1
+
+    await record_audit_event(
+        db,
+        user_id=user_id,
+        action="trade.bulk_updated",
+        resource_type="position_roundtrip",
+        resource_id=",".join(unique_ids[:10]),
+        request_id=request_id,
+        ip_hash=ip_hash,
+        metadata={"updated_count": updated_count, "total_selected": len(unique_ids)},
+    )
+    return BulkTradeUpdateResponse(updated_count=updated_count, trade_ids=unique_ids)

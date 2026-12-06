@@ -18,6 +18,23 @@ _DEV_FERNET_KEY = "bG9jYWwtZGV2LWZlcm5ldC1rZXktMzItYnl0ZXMtMDA="
 _MONGODB_PLACEHOLDER_MARKERS = ("<db_user>", "<db_password>", "<cluster>", "replace-with")
 
 
+def parse_fernet_keys(raw_value: str) -> list[str]:
+    """Parse one or more comma-separated Fernet keys (primary first, legacy keys after)."""
+    parts = [part.strip().strip("\"'") for part in raw_value.split(",") if part.strip()]
+    if not parts:
+        raise ValueError(
+            "CREDENTIALS_ENCRYPTION_KEY must be a valid 32-byte urlsafe base64 Fernet key"
+        )
+    for part in parts:
+        try:
+            Fernet(part.encode("utf-8"))
+        except Exception as exc:
+            raise ValueError(
+                "CREDENTIALS_ENCRYPTION_KEY must contain valid 32-byte urlsafe base64 Fernet key(s)"
+            ) from exc
+    return parts
+
+
 def normalize_origin_url(raw: str) -> str:
     """Normalize an origin/URL string into canonical 'scheme://host[:port]' form."""
     cleaned = raw.strip().strip("\"'").rstrip("/")
@@ -69,6 +86,9 @@ class Settings(BaseSettings):
     cookie_secure: bool | None = None
     auth_rate_limit_max_attempts: int = Field(default=10, ge=1, le=200)
     auth_rate_limit_window_seconds: int = Field(default=300, ge=10, le=3600)
+    auth_ip_rate_limit_max_attempts: int | None = Field(default=None, ge=1, le=1000)
+    heavy_rate_limit_max_attempts: int = Field(default=60, ge=1, le=2000)
+    heavy_rate_limit_window_seconds: int = Field(default=60, ge=5, le=3600)
     allow_open_registration: bool = False
     allowed_origins: str | None = None
 
@@ -236,12 +256,8 @@ class Settings(BaseSettings):
             enc_key = _DEV_FERNET_KEY
             self.credentials_encryption_key = SecretStr(enc_key)
 
-        try:
-            Fernet(enc_key.encode("utf-8"))
-        except Exception as exc:
-            raise ValueError(
-                "CREDENTIALS_ENCRYPTION_KEY must be a valid 32-byte urlsafe base64 Fernet key"
-            ) from exc
+        parsed_keys = parse_fernet_keys(enc_key)
+        primary_enc_key = parsed_keys[0]
 
         mongo_uri_val = self.mongodb_uri.get_secret_value().strip()
         if not mongo_uri_val or any(m in mongo_uri_val for m in _MONGODB_PLACEHOLDER_MARKERS):
@@ -333,7 +349,7 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "SESSION_SECRET must be a strong >=32 char secret in staging/production"
                 )
-            if enc_key == _DEV_FERNET_KEY:
+            if primary_enc_key == _DEV_FERNET_KEY:
                 raise ValueError(
                     "CREDENTIALS_ENCRYPTION_KEY must not use dev placeholder in staging/production"
                 )

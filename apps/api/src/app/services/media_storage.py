@@ -107,7 +107,7 @@ class CloudinaryMediaStorage:
         except (cloudinary.exceptions.Error, OSError, ValueError) as exc:
             logger.warning("Cloudinary upload error", key=key, error=str(exc))
             raise DomainError(
-                f"Failed to upload asset to Cloudinary: {exc}",
+                "Failed to upload asset to Cloudinary storage",
                 status_code=502,
             ) from exc
 
@@ -130,7 +130,7 @@ class CloudinaryMediaStorage:
         except (cloudinary.exceptions.Error, OSError, ValueError) as exc:
             logger.warning("Cloudinary delete error", key=key, error=str(exc))
             raise DomainError(
-                f"Failed to delete asset from Cloudinary: {exc}",
+                "Failed to delete asset from Cloudinary storage",
                 status_code=502,
             ) from exc
 

@@ -266,3 +266,19 @@ class StrategyGroupPublic(BaseModel):
     currency: str
     notes: str
     created_at: datetime
+
+
+class BulkTradeUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    trade_ids: list[str] = Field(min_length=1, max_length=200)
+    strategy_id: str | None = None
+    setup: str | None = Field(default=None, max_length=120)
+    timeframe: str | None = Field(default=None, max_length=32)
+    add_tags: list[TradeTagItem] = Field(default_factory=list, max_length=20)
+    remove_tag_values: list[str] = Field(default_factory=list, max_length=20)
+
+
+class BulkTradeUpdateResponse(BaseModel):
+    updated_count: int
+    trade_ids: list[str]

@@ -16,6 +16,8 @@ from app.api.deps import (
 )
 from app.core.config import Settings
 from app.models.trade import (
+    BulkTradeUpdateRequest,
+    BulkTradeUpdateResponse,
     ExecutionInput,
     ExecutionPublic,
     ManualTradeCreateRequest,
@@ -29,6 +31,7 @@ from app.models.trade import (
 from app.services.trade_service import (
     add_execution_to_manual_trade,
     add_in_trade_comment,
+    bulk_update_trades,
     create_manual_trade,
     create_strategy_group,
     delete_manual_trade,
@@ -124,6 +127,23 @@ async def remove_strategy_group(
         db,
         user_id=principal.user_id,
         group_id=group_id,
+        request_id=get_request_id(request),
+        ip_hash=get_client_ip_hash(request, settings),
+    )
+
+
+@router.post("/bulk-update", response_model=BulkTradeUpdateResponse)
+async def post_bulk_update_trades(
+    payload: BulkTradeUpdateRequest,
+    request: Request,
+    principal: AuthenticatedPrincipal = Depends(get_current_principal),
+    settings: Settings = Depends(get_app_settings),
+    db: Any = Depends(get_db),
+) -> BulkTradeUpdateResponse:
+    return await bulk_update_trades(
+        db,
+        user_id=principal.user_id,
+        payload=payload,
         request_id=get_request_id(request),
         ip_hash=get_client_ip_hash(request, settings),
     )

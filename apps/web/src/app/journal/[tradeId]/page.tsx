@@ -25,9 +25,60 @@ import type {
   PostTradeReview,
   PsychologyReport,
   ScreenshotStage,
+  TagType,
   TradeExecution,
   TradeRoundTrip,
+  TradeTagItem,
 } from "@/lib/types";
+
+const VALID_TAG_TYPES: ReadonlySet<TagType> = new Set<TagType>([
+  "setup",
+  "session",
+  "mistake",
+  "emotion",
+  "market_regime",
+  "catalyst",
+  "custom",
+]);
+
+function formatEditableTag(tag: TradeTagItem): string {
+  return tag.tag_type && tag.tag_type !== "setup" ? `${tag.tag_type}:${tag.value}` : tag.value;
+}
+
+function parseEditableTags(raw: string, existingTags: TradeTagItem[] = []): TradeTagItem[] {
+  const existingByKey = new Map<string, TradeTagItem>();
+  for (const tag of existingTags) {
+    existingByKey.set(`${tag.tag_type}:${tag.value.toLowerCase()}`, tag);
+    if (!existingByKey.has(tag.value.toLowerCase())) {
+      existingByKey.set(tag.value.toLowerCase(), tag);
+    }
+  }
+  return raw
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean)
+    .map((token) => {
+      const colonIdx = token.indexOf(":");
+      if (colonIdx > 0) {
+        const prefix = token.slice(0, colonIdx).trim().toLowerCase() as TagType;
+        const value = token.slice(colonIdx + 1).trim();
+        if (VALID_TAG_TYPES.has(prefix) && value) {
+          const matched = existingByKey.get(`${prefix}:${value.toLowerCase()}`);
+          return {
+            tag_type: prefix,
+            value,
+            source: matched?.source ?? ("user" as const),
+          };
+        }
+      }
+      const matched = existingByKey.get(token.toLowerCase());
+      return {
+        tag_type: matched?.tag_type ?? ("setup" as const),
+        value: token,
+        source: matched?.source ?? ("user" as const),
+      };
+    });
+}
 
 function TradeDetailContent({ tradeId }: { tradeId: string }) {
   const router = useRouter();
@@ -105,7 +156,7 @@ function TradeDetailContent({ tradeId }: { tradeId: string }) {
       setPlannedTarget(detail.trade.planned_target ?? "");
       setMaePrice(detail.trade.mae_price ?? "");
       setMfePrice(detail.trade.mfe_price ?? "");
-      setTagsRaw(detail.trade.tags.map((t) => t.value).join(", "));
+      setTagsRaw(detail.trade.tags.map(formatEditableTag).join(", "));
       setPsychology(detail.trade.psychology);
       setReview(detail.trade.post_trade_review);
       setError(null);
@@ -125,11 +176,7 @@ function TradeDetailContent({ tradeId }: { tradeId: string }) {
     setSaveMessage(null);
     setError(null);
     try {
-      const parsedTags = tagsRaw
-        .split(",")
-        .map((v) => v.trim())
-        .filter(Boolean)
-        .map((value) => ({ tag_type: "setup" as const, value, source: "user" as const }));
+      const parsedTags = parseEditableTags(tagsRaw, trade?.tags ?? []);
 
       await updateTrade(tradeId, {
         notes,
@@ -193,14 +240,34 @@ function TradeDetailContent({ tradeId }: { tradeId: string }) {
   const handleAddComment = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!commentText.trim()) return;
-    await addTradeComment(tradeId, { event_type: commentType, comment: commentText });
-    setCommentText("");
-    await loadAll();
+    setError(null);
+    try {
+      await addTradeComment(tradeId, { event_type: commentType, comment: commentText });
+      setCommentText("");
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Failed to add comment");
+    }
   };
 
   const handleDeleteTrade = async () => {
-    await deleteManualTrade(tradeId);
-    router.replace("/journal");
+    setError(null);
+    try {
+      await deleteManualTrade(tradeId);
+      router.replace("/journal");
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Failed to delete trade");
+    }
+  };
+
+  const handleDeleteMedia = async (mediaId: string) => {
+    setError(null);
+    try {
+      await deleteMedia(mediaId);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Failed to delete screenshot");
+    }
   };
 
   if (loading) {
@@ -500,7 +567,7 @@ function TradeDetailContent({ tradeId }: { tradeId: string }) {
                       </button>
                       <button
                         type="button"
-                        onClick={() => void deleteMedia(img.id).then(() => loadAll())}
+                        onClick={() => void handleDeleteMedia(img.id)}
                         aria-label="Delete screenshot"
                         className="text-muted hover:text-loss"
                       >
@@ -538,8 +605,11 @@ function TradeDetailContent({ tradeId }: { tradeId: string }) {
 
           <div className="grid gap-3 sm:grid-cols-4">
             <div>
-              <label className="block text-xs text-muted">Initial Risk ($)</label>
+              <label htmlFor="trade-initial-risk" className="block text-xs text-muted">
+                Initial Risk ($)
+              </label>
               <input
+                id="trade-initial-risk"
                 type="text"
                 value={initialRisk}
                 onChange={(e) => setInitialRisk(e.target.value)}
@@ -547,8 +617,11 @@ function TradeDetailContent({ tradeId }: { tradeId: string }) {
               />
             </div>
             <div>
-              <label className="block text-xs text-muted">Execution Grade</label>
+              <label htmlFor="trade-execution-grade" className="block text-xs text-muted">
+                Execution Grade
+              </label>
               <select
+                id="trade-execution-grade"
                 value={review.execution_grade ?? ""}
                 onChange={(e) =>
                   setReview((r) => ({
@@ -567,8 +640,11 @@ function TradeDetailContent({ tradeId }: { tradeId: string }) {
               </select>
             </div>
             <div>
-              <label className="block text-xs text-muted">Plan Adherence</label>
+              <label htmlFor="trade-plan-adherence" className="block text-xs text-muted">
+                Plan Adherence
+              </label>
               <select
+                id="trade-plan-adherence"
                 value={review.plan_adherence ?? ""}
                 onChange={(e) =>
                   setReview((r) => ({
@@ -586,9 +662,65 @@ function TradeDetailContent({ tradeId }: { tradeId: string }) {
               </select>
             </div>
             <div>
-              <label className="block text-xs text-muted">Tags (comma-separated)</label>
+              <label htmlFor="trade-exit-quality" className="block text-xs text-muted">
+                Exit Quality
+              </label>
+              <select
+                id="trade-exit-quality"
+                value={review.exit_quality ?? ""}
+                onChange={(e) =>
+                  setReview((r) => ({
+                    ...r,
+                    exit_quality: (e.target.value || null) as PostTradeReview["exit_quality"],
+                  }))
+                }
+                className="mt-1 w-full rounded border border-border bg-canvas px-2 py-1 text-xs"
+              >
+                <option value="">—</option>
+                <option value="planned">Planned</option>
+                <option value="early">Early</option>
+                <option value="late">Late</option>
+                <option value="stopped">Stopped</option>
+                <option value="manual">Manual</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="grid gap-3 sm:grid-cols-3">
+            <div>
+              <label htmlFor="trade-planned-stop" className="block text-xs text-muted">
+                Planned Stop Loss
+              </label>
               <input
+                id="trade-planned-stop"
                 type="text"
+                placeholder="Optional stop price"
+                value={plannedStop}
+                onChange={(e) => setPlannedStop(e.target.value)}
+                className="mt-1 w-full rounded border border-border bg-canvas px-2 py-1 font-mono text-xs"
+              />
+            </div>
+            <div>
+              <label htmlFor="trade-planned-target" className="block text-xs text-muted">
+                Planned Take Profit
+              </label>
+              <input
+                id="trade-planned-target"
+                type="text"
+                placeholder="Optional target price"
+                value={plannedTarget}
+                onChange={(e) => setPlannedTarget(e.target.value)}
+                className="mt-1 w-full rounded border border-border bg-canvas px-2 py-1 font-mono text-xs"
+              />
+            </div>
+            <div>
+              <label htmlFor="trade-tags" className="block text-xs text-muted">
+                Tags (comma-separated, optional type:value)
+              </label>
+              <input
+                id="trade-tags"
+                type="text"
+                placeholder="e.g. breakout, mistake:chasing"
                 value={tagsRaw}
                 onChange={(e) => setTagsRaw(e.target.value)}
                 className="mt-1 w-full rounded border border-border bg-canvas px-2 py-1 text-xs"
@@ -627,8 +759,11 @@ function TradeDetailContent({ tradeId }: { tradeId: string }) {
 
           <div className="grid gap-3 sm:grid-cols-3">
             <div>
-              <label className="block text-xs text-muted">Pre-Trade Emotion</label>
+              <label htmlFor="trade-emotion-pre" className="block text-xs text-muted">
+                Pre-Trade Emotion
+              </label>
               <input
+                id="trade-emotion-pre"
                 type="text"
                 value={psychology.emotion_pre}
                 onChange={(e) => setPsychology((p) => ({ ...p, emotion_pre: e.target.value }))}
@@ -636,8 +771,11 @@ function TradeDetailContent({ tradeId }: { tradeId: string }) {
               />
             </div>
             <div>
-              <label className="block text-xs text-muted">During-Trade Emotion</label>
+              <label htmlFor="trade-emotion-during" className="block text-xs text-muted">
+                During-Trade Emotion
+              </label>
               <input
+                id="trade-emotion-during"
                 type="text"
                 value={psychology.emotion_during}
                 onChange={(e) => setPsychology((p) => ({ ...p, emotion_during: e.target.value }))}
@@ -645,8 +783,11 @@ function TradeDetailContent({ tradeId }: { tradeId: string }) {
               />
             </div>
             <div>
-              <label className="block text-xs text-muted">Post-Trade Emotion</label>
+              <label htmlFor="trade-emotion-post" className="block text-xs text-muted">
+                Post-Trade Emotion
+              </label>
               <input
+                id="trade-emotion-post"
                 type="text"
                 value={psychology.emotion_post}
                 onChange={(e) => setPsychology((p) => ({ ...p, emotion_post: e.target.value }))}
@@ -655,10 +796,96 @@ function TradeDetailContent({ tradeId }: { tradeId: string }) {
             </div>
           </div>
 
+          <div className="grid gap-3 sm:grid-cols-3">
+            <div>
+              <label htmlFor="trade-confidence" className="block text-xs text-muted">
+                Confidence (1–5)
+              </label>
+              <input
+                id="trade-confidence"
+                type="number"
+                min={1}
+                max={5}
+                value={psychology.confidence_score ?? ""}
+                onChange={(e) =>
+                  setPsychology((p) => ({
+                    ...p,
+                    confidence_score: e.target.value ? Number(e.target.value) : null,
+                  }))
+                }
+                className="mt-1 w-full rounded border border-border bg-canvas px-2 py-1 font-mono text-xs"
+              />
+            </div>
+            <div>
+              <label htmlFor="trade-fatigue" className="block text-xs text-muted">
+                Fatigue Level (1–5)
+              </label>
+              <input
+                id="trade-fatigue"
+                type="number"
+                min={1}
+                max={5}
+                value={psychology.fatigue_level ?? ""}
+                onChange={(e) =>
+                  setPsychology((p) => ({
+                    ...p,
+                    fatigue_level: e.target.value ? Number(e.target.value) : null,
+                  }))
+                }
+                className="mt-1 w-full rounded border border-border bg-canvas px-2 py-1 font-mono text-xs"
+              />
+            </div>
+            <div>
+              <label htmlFor="trade-rule-followed" className="block text-xs text-muted">
+                Rules Followed?
+              </label>
+              <select
+                id="trade-rule-followed"
+                value={
+                  psychology.rule_followed === null
+                    ? ""
+                    : psychology.rule_followed
+                      ? "true"
+                      : "false"
+                }
+                onChange={(e) =>
+                  setPsychology((p) => ({
+                    ...p,
+                    rule_followed:
+                      e.target.value === "" ? null : e.target.value === "true",
+                  }))
+                }
+                className="mt-1 w-full rounded border border-border bg-canvas px-2 py-1 text-xs"
+              >
+                <option value="">—</option>
+                <option value="true">Yes</option>
+                <option value="false">No</option>
+              </select>
+            </div>
+          </div>
+
+          <div>
+            <label htmlFor="trade-psychology-notes" className="block text-xs text-muted">
+              Psychology Notes
+            </label>
+            <textarea
+              id="trade-psychology-notes"
+              rows={2}
+              value={psychology.psychology_notes}
+              onChange={(e) =>
+                setPsychology((p) => ({ ...p, psychology_notes: e.target.value }))
+              }
+              className="mt-1 w-full rounded border border-border bg-canvas px-2 py-1 text-xs"
+            />
+          </div>
+
           <div className="grid gap-3 sm:grid-cols-2">
             <div>
-              <label className="block text-xs text-muted">What Went Well</label>
+              <label htmlFor="trade-went-well" className="block text-xs text-muted">
+                What Went Well
+              </label>
               <textarea
+                id="trade-went-well"
                 rows={2}
                 value={review.what_went_well}
                 onChange={(e) => setReview((r) => ({ ...r, what_went_well: e.target.value }))}
@@ -666,19 +893,52 @@ function TradeDetailContent({ tradeId }: { tradeId: string }) {
               />
             </div>
             <div>
-              <label className="block text-xs text-muted">What Failed / Lesson</label>
+              <label htmlFor="trade-what-failed" className="block text-xs text-muted">
+                What Failed
+              </label>
               <textarea
+                id="trade-what-failed"
+                rows={2}
+                value={review.what_failed}
+                onChange={(e) => setReview((r) => ({ ...r, what_failed: e.target.value }))}
+                className="mt-1 w-full rounded border border-border bg-canvas px-2 py-1 text-xs"
+              />
+            </div>
+          </div>
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div>
+              <label htmlFor="trade-lesson" className="block text-xs text-muted">
+                Key Lesson
+              </label>
+              <textarea
+                id="trade-lesson"
                 rows={2}
                 value={review.lesson}
                 onChange={(e) => setReview((r) => ({ ...r, lesson: e.target.value }))}
                 className="mt-1 w-full rounded border border-border bg-canvas px-2 py-1 text-xs"
               />
             </div>
+            <div>
+              <label htmlFor="trade-next-action" className="block text-xs text-muted">
+                Next Action
+              </label>
+              <textarea
+                id="trade-next-action"
+                rows={2}
+                value={review.next_action}
+                onChange={(e) => setReview((r) => ({ ...r, next_action: e.target.value }))}
+                className="mt-1 w-full rounded border border-border bg-canvas px-2 py-1 text-xs"
+              />
+            </div>
           </div>
 
           <div>
-            <label className="block text-xs text-muted">General Written Notes</label>
+            <label htmlFor="trade-notes" className="block text-xs text-muted">
+              General Written Notes
+            </label>
             <textarea
+              id="trade-notes"
               rows={2}
               value={notes}
               onChange={(e) => setNotes(e.target.value)}

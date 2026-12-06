@@ -6,6 +6,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
 import httpx
+from bson import ObjectId
 
 from app.core.decimal_utils import to_decimal, to_decimal128
 from app.models.fx import FxRatePublic, FxRateUpsertRequest, FxSyncResponse
@@ -34,10 +35,13 @@ def fx_doc_to_public(doc: Mapping[str, Any]) -> FxRatePublic:
 async def list_fx_rates(
     db: Any,
     *,
+    user_id: ObjectId | None = None,
     base_currency: str | None = None,
     quote_currency: str | None = None,
 ) -> list[FxRatePublic]:
     query: dict[str, Any] = {}
+    if user_id is not None:
+        query["user_id"] = {"$in": [user_id, None]}
     if base_currency:
         query["base_currency"] = base_currency.strip().upper()
     if quote_currency:
@@ -50,6 +54,7 @@ async def upsert_fx_rate(
     db: Any,
     *,
     payload: FxRateUpsertRequest,
+    user_id: ObjectId | None = None,
 ) -> FxRatePublic:
     if payload.base_currency == payload.quote_currency:
         raise DomainError("Base and quote currency must differ", status_code=422)
@@ -57,6 +62,7 @@ async def upsert_fx_rate(
     now = datetime.now(UTC)
     existing = await db["fx_rates"].find_one(
         {
+            "user_id": user_id,
             "base_currency": payload.base_currency,
             "quote_currency": payload.quote_currency,
             "rate_time": r_time,
@@ -74,6 +80,7 @@ async def upsert_fx_rate(
         return fx_doc_to_public(updated)
 
     doc: dict[str, Any] = {
+        "user_id": user_id,
         "base_currency": payload.base_currency,
         "quote_currency": payload.quote_currency,
         "rate": to_decimal128(payload.rate),
@@ -90,6 +97,7 @@ async def sync_frankfurter_rates(
     db: Any,
     *,
     base_currency: str,
+    user_id: ObjectId | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> FxSyncResponse:
     """Fetch latest daily ECB reference FX rates via Frankfurter API and cache into fx_rates."""
@@ -120,6 +128,7 @@ async def sync_frankfurter_rates(
             continue
         pub = await upsert_fx_rate(
             db,
+            user_id=user_id,
             payload=FxRateUpsertRequest(
                 base_currency=base,
                 quote_currency=q_code,
@@ -137,15 +146,16 @@ class FxRateResolver:
     """Deterministic FX resolver converting between account currencies and reporting currency."""
 
     def __init__(self, rates: Sequence[Mapping[str, Any]]) -> None:
-        self._by_pair: dict[tuple[str, str], list[tuple[datetime, Decimal, str]]] = {}
+        self._by_pair: dict[tuple[str, str], list[tuple[datetime, int, Decimal, str]]] = {}
         for row in rates:
             pair = (str(row["base_currency"]).upper(), str(row["quote_currency"]).upper())
             r_dt = _ensure_utc(row["rate_time"])
             r_val = to_decimal(row["rate"])
             src = str(row.get("source", "manual"))
-            self._by_pair.setdefault(pair, []).append((r_dt, r_val, src))
+            is_user_scoped = 1 if row.get("user_id") is not None else 0
+            self._by_pair.setdefault(pair, []).append((r_dt, is_user_scoped, r_val, src))
         for entries in self._by_pair.values():
-            entries.sort(key=lambda e: e[0])
+            entries.sort(key=lambda e: (e[0], e[1]))
 
     def _lookup_direct_or_inverse(
         self,
@@ -159,15 +169,15 @@ class FxRateResolver:
         if direct:
             prior = [e for e in direct if e[0] <= target_dt]
             chosen = prior[-1] if prior else direct[0]
-            return chosen[1], chosen[2], chosen[0]
+            return chosen[2], chosen[3], chosen[0]
 
         inverse = self._by_pair.get((to_ccy, from_ccy))
         if inverse:
             prior = [e for e in inverse if e[0] <= target_dt]
             chosen = prior[-1] if prior else inverse[0]
-            if chosen[1] > Decimal("0"):
-                inv_rate = (Decimal("1") / chosen[1]).quantize(_Q8, rounding=ROUND_HALF_UP)
-                return inv_rate, f"{chosen[2]}:inverse", chosen[0]
+            if chosen[2] > Decimal("0"):
+                inv_rate = (Decimal("1") / chosen[2]).quantize(_Q8, rounding=ROUND_HALF_UP)
+                return inv_rate, f"{chosen[3]}:inverse", chosen[0]
 
         return None
 
@@ -211,6 +221,7 @@ def compute_excursion_metrics(
     mfe_price: Decimal | None,
     mae_amount: Decimal | None = None,
     mfe_amount: Decimal | None = None,
+    quote_to_account_rate: Decimal = Decimal("1"),
 ) -> tuple[Decimal | None, Decimal | None, Decimal | None, Decimal | None]:
     """Compute (mae_amount, mfe_amount, mae_r, mfe_r) in account currency & R cleanly."""
     sign = Decimal("1") if direction == "long" else Decimal("-1")
@@ -218,16 +229,18 @@ def compute_excursion_metrics(
     calc_mae_amt = mae_amount
     if calc_mae_amt is None and mae_price is not None and total_exit_qty > Decimal("0"):
         adverse_move = (avg_entry_price - mae_price) * sign
-        calc_mae_amt = max(Decimal("0"), adverse_move * total_exit_qty * contract_size).quantize(
-            _Q4, rounding=ROUND_HALF_UP
-        )
+        calc_mae_amt = max(
+            Decimal("0"),
+            adverse_move * total_exit_qty * contract_size * quote_to_account_rate,
+        ).quantize(_Q4, rounding=ROUND_HALF_UP)
 
     calc_mfe_amt = mfe_amount
     if calc_mfe_amt is None and mfe_price is not None and total_exit_qty > Decimal("0"):
         fav_move = (mfe_price - avg_entry_price) * sign
-        calc_mfe_amt = max(Decimal("0"), fav_move * total_exit_qty * contract_size).quantize(
-            _Q4, rounding=ROUND_HALF_UP
-        )
+        calc_mfe_amt = max(
+            Decimal("0"),
+            fav_move * total_exit_qty * contract_size * quote_to_account_rate,
+        ).quantize(_Q4, rounding=ROUND_HALF_UP)
 
     mae_r: Decimal | None = None
     mfe_r: Decimal | None = None
@@ -240,6 +253,33 @@ def compute_excursion_metrics(
     return calc_mae_amt, calc_mfe_amt, mae_r, mfe_r
 
 
-async def load_fx_resolver(db: Any) -> FxRateResolver:
-    docs = await db["fx_rates"].find({}).to_list(length=5000)
+async def load_fx_resolver(
+    db: Any,
+    *,
+    user_id: ObjectId | None = None,
+) -> FxRateResolver:
+    query: dict[str, Any] = {"user_id": {"$in": [user_id, None]}} if user_id is not None else {}
+    docs = await db["fx_rates"].find(query).to_list(length=5000)
     return FxRateResolver(docs)
+
+
+async def resolve_quote_to_account_rate(
+    db: Any,
+    *,
+    user_id: ObjectId,
+    instrument: Mapping[str, Any],
+    account: Mapping[str, Any],
+    at_utc: datetime,
+) -> Decimal | None:
+    """Resolve instrument quote_currency -> account_currency rate when currencies differ."""
+    quote_ccy = str(instrument.get("quote_currency") or "").strip().upper()
+    acct_ccy = str(account.get("account_currency") or "").strip().upper()
+    if not quote_ccy or not acct_ccy or quote_ccy == acct_ccy:
+        return Decimal("1")
+    resolver = await load_fx_resolver(db, user_id=user_id)
+    rate, _src, _ts = resolver.resolve_rate(
+        from_currency=quote_ccy,
+        to_currency=acct_ccy,
+        at_utc=at_utc,
+    )
+    return rate

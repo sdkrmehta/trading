@@ -30,6 +30,9 @@ def rule_set_doc_to_public(doc: dict[str, Any]) -> TradingRuleSetPublic:
         max_trades_per_day=doc.get("max_trades_per_day"),
         max_consecutive_losses_per_day=doc.get("max_consecutive_losses_per_day"),
         max_risk_per_trade=doc.get("max_risk_per_trade"),
+        max_total_drawdown=doc.get("max_total_drawdown"),
+        max_trailing_drawdown=doc.get("max_trailing_drawdown"),
+        max_best_day_profit_share_pct=doc.get("max_best_day_profit_share_pct"),
         require_stop_loss=bool(doc.get("require_stop_loss", False)),
         require_initial_risk=bool(doc.get("require_initial_risk", False)),
         require_playbook=bool(doc.get("require_playbook", False)),
@@ -117,6 +120,21 @@ async def create_rule_set(
             if payload.max_risk_per_trade is not None
             else None
         ),
+        "max_total_drawdown": (
+            to_decimal128(payload.max_total_drawdown)
+            if payload.max_total_drawdown is not None
+            else None
+        ),
+        "max_trailing_drawdown": (
+            to_decimal128(payload.max_trailing_drawdown)
+            if payload.max_trailing_drawdown is not None
+            else None
+        ),
+        "max_best_day_profit_share_pct": (
+            to_decimal128(payload.max_best_day_profit_share_pct)
+            if payload.max_best_day_profit_share_pct is not None
+            else None
+        ),
         "require_stop_loss": payload.require_stop_loss,
         "require_initial_risk": payload.require_initial_risk,
         "require_playbook": payload.require_playbook,
@@ -191,6 +209,9 @@ async def update_rule_set(
     for dec_field in (
         "max_daily_loss",
         "max_risk_per_trade",
+        "max_total_drawdown",
+        "max_trailing_drawdown",
+        "max_best_day_profit_share_pct",
         "weekly_pnl_target",
         "weekly_min_adherence_pct",
     ):

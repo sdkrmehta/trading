@@ -136,6 +136,9 @@ class RiskExecutionAnalyticsResponse(BaseModel):
     by_instrument: list[SliceBreakdownItem]
     by_asset_class: list[SliceBreakdownItem]
     by_provenance: list[SliceBreakdownItem]
+    by_emotion: list[SliceBreakdownItem] = Field(default_factory=list)
+    by_confidence: list[SliceBreakdownItem] = Field(default_factory=list)
+    by_mistake_tag: list[SliceBreakdownItem] = Field(default_factory=list)
 
 
 def zero_decimal() -> Decimal:

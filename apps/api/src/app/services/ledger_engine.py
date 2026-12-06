@@ -1,17 +1,73 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Literal
 
 from app.core.decimal_utils import to_decimal
+from app.models.instrument import ProfitCalcMode
 
 CALCULATION_VERSION = "1.0.0"
 _QUANT_8 = Decimal("0.00000001")
 _QUANT_4 = Decimal("0.0001")
+
+_LINEAR_MULTIPLIER_MODES: frozenset[ProfitCalcMode] = frozenset(
+    {"forex", "cfd", "futures", "stock", "option", "crypto_spot", "crypto_perp"}
+)
+
+
+def calculate_leg_gross_pnl(
+    *,
+    entry_price: Decimal,
+    exit_price: Decimal,
+    qty: Decimal,
+    contract_size: Decimal,
+    direction: Literal["long", "short"],
+    profit_calc_mode: ProfitCalcMode = "cfd",
+    quote_to_account_rate: Decimal | None = None,
+    quote_currency: str | None = None,
+    base_currency: str | None = None,
+    account_currency: str | None = None,
+) -> Decimal:
+    """Compute gross P&L using explicit asset profit_calc_mode and quote-to-account conversion."""
+    if profit_calc_mode not in _LINEAR_MULTIPLIER_MODES:
+        raise ValueError(f"Unsupported profit_calc_mode: {profit_calc_mode}")
+
+    sign = Decimal("1") if direction == "long" else Decimal("-1")
+    q_ccy = quote_currency.strip().upper() if quote_currency else None
+    b_ccy = base_currency.strip().upper() if base_currency else None
+    a_ccy = account_currency.strip().upper() if account_currency else None
+
+    if (
+        profit_calc_mode == "crypto_perp"
+        and b_ccy
+        and a_ccy
+        and q_ccy
+        and b_ccy == a_ccy != q_ccy
+        and entry_price > 0
+        and exit_price > 0
+    ):
+        # Inverse coin-margined perpetual contract settled in base asset
+        return qty * contract_size * sign * (
+            (Decimal("1") / entry_price) - (Decimal("1") / exit_price)
+        )
+
+    quote_pnl = (exit_price - entry_price) * qty * contract_size * sign
+    if quote_to_account_rate is not None:
+        return quote_pnl * quote_to_account_rate
+    if (
+        profit_calc_mode == "forex"
+        and b_ccy
+        and a_ccy
+        and q_ccy
+        and b_ccy == a_ccy != q_ccy
+        and exit_price > 0
+    ):
+        return quote_pnl / exit_price
+    return quote_pnl
 
 
 def _q8(val: Decimal) -> Decimal:
@@ -55,6 +111,7 @@ class ReconstructedRoundTrip:
     is_breakeven: bool
     execution_ids: list[str]
     position_key: str | None = None
+    quote_to_account_rate: Decimal | None = None
 
 
 @dataclass(slots=True)
@@ -74,13 +131,16 @@ class _ActiveNettingRoundTrip:
     exit_notional: Decimal = Decimal("0")
     realized_gross_pnl: Decimal = Decimal("0")
     broker_pnl_sum: Decimal = Decimal("0")
-    has_broker_pnl: bool = False
+    opening_broker_pnl_sum: Decimal = Decimal("0")
+    closing_legs_count: int = 0
+    closing_legs_with_pnl: int = 0
     commission: Decimal = Decimal("0")
     swap_financing: Decimal = Decimal("0")
     other_fees: Decimal = Decimal("0")
     taxes: Decimal = Decimal("0")
     execution_ids: list[str] = field(default_factory=list)
     last_exit_time: datetime | None = None
+    last_quote_rate: Decimal | None = None
 
 
 def _execution_sort_key(ex: Mapping[str, Any]) -> tuple[datetime, str]:
@@ -99,7 +159,12 @@ def _finalize_netting_roundtrip(
         if state.total_exit_qty > 0
         else None
     )
-    gross_pnl = _q8(state.broker_pnl_sum if state.has_broker_pnl else state.realized_gross_pnl)
+    has_broker_pnl = (
+        state.closing_legs_count > 0
+        and state.closing_legs_with_pnl == state.closing_legs_count
+    )
+    total_broker_pnl = state.broker_pnl_sum + state.opening_broker_pnl_sum
+    gross_pnl = _q8(total_broker_pnl if has_broker_pnl else state.realized_gross_pnl)
     total_fees = state.commission + state.swap_financing + state.other_fees + state.taxes
     net_pnl = _q8(gross_pnl - total_fees)
     close_time = state.last_exit_time if is_closed else None
@@ -125,10 +190,11 @@ def _finalize_netting_roundtrip(
         other_fees=_q8(state.other_fees),
         taxes=_q8(state.taxes),
         net_pnl=net_pnl,
-        broker_reported_pnl=_q8(state.broker_pnl_sum) if state.has_broker_pnl else None,
+        broker_reported_pnl=_q8(total_broker_pnl) if has_broker_pnl else None,
         is_breakeven=is_closed and net_pnl == Decimal("0"),
         execution_ids=list(state.execution_ids),
         position_key=None,
+        quote_to_account_rate=state.last_quote_rate,
     )
 
 
@@ -136,6 +202,12 @@ def _reconstruct_hedging(
     sorted_executions: Sequence[Mapping[str, Any]],
     *,
     contract_size: Decimal,
+    profit_calc_mode: ProfitCalcMode = "cfd",
+    quote_to_account_rate: Decimal | None = None,
+    quote_currency: str | None = None,
+    base_currency: str | None = None,
+    account_currency: str | None = None,
+    resolve_quote_rate: Callable[[datetime], Decimal | None] | None = None,
 ) -> list[ReconstructedRoundTrip]:
     groups: dict[str, list[Mapping[str, Any]]] = {}
     for ex in sorted_executions:
@@ -156,8 +228,10 @@ def _reconstruct_hedging(
         swap = Decimal("0")
         other_fees = Decimal("0")
         taxes = Decimal("0")
-        broker_pnl_sum = Decimal("0")
-        has_broker_pnl = False
+        opening_broker_pnl = Decimal("0")
+        closing_broker_pnl = Decimal("0")
+        closing_fills_count = 0
+        closing_fills_with_pnl = 0
         execution_ids: list[str] = []
         open_time = fills[0]["event_time"]
         last_exit_time: datetime | None = None
@@ -172,18 +246,23 @@ def _reconstruct_hedging(
             swap += to_decimal(ex.get("swap", "0"))
             other_fees += to_decimal(ex.get("other_fees", "0"))
             taxes += to_decimal(ex.get("taxes", "0"))
-            if ex.get("broker_reported_pnl") is not None:
-                has_broker_pnl = True
-                broker_pnl_sum += to_decimal(ex["broker_reported_pnl"])
 
             execution_ids.append(str(ex["_id"]))
-            if ex["side"] == open_side and ex.get("deal_entry_type", "in") == "in":
+            is_open_fill = ex["side"] == open_side and ex.get("deal_entry_type", "in") == "in"
+            raw_broker_pnl = ex.get("broker_reported_pnl")
+            if is_open_fill:
                 total_entry_qty += qty
                 entry_notional += qty * price
+                if raw_broker_pnl is not None:
+                    opening_broker_pnl += to_decimal(raw_broker_pnl)
             else:
                 total_exit_qty += qty
                 exit_notional += qty * price
                 last_exit_time = ex["event_time"]
+                closing_fills_count += 1
+                if raw_broker_pnl is not None:
+                    closing_fills_with_pnl += 1
+                    closing_broker_pnl += to_decimal(raw_broker_pnl)
 
         if total_entry_qty <= 0:
             raise ValueError("Hedging position must include at least one opening fill")
@@ -194,11 +273,33 @@ def _reconstruct_hedging(
         avg_entry = _q8(entry_notional / total_entry_qty)
         avg_exit = _q8(exit_notional / total_exit_qty) if total_exit_qty > 0 else None
 
+        has_broker_pnl = (
+            closing_fills_count > 0 and closing_fills_with_pnl == closing_fills_count
+        )
+        total_broker_pnl = opening_broker_pnl + closing_broker_pnl
+        eff_q_rate = (
+            resolve_quote_rate(last_exit_time or open_time)
+            if resolve_quote_rate is not None
+            else quote_to_account_rate
+        )
+
         if has_broker_pnl:
-            gross_pnl = _q8(broker_pnl_sum)
+            gross_pnl = _q8(total_broker_pnl)
         elif total_exit_qty > 0 and avg_exit is not None:
-            sign = Decimal("1") if direction == "long" else Decimal("-1")
-            gross_pnl = _q8((avg_exit - avg_entry) * total_exit_qty * contract_size * sign)
+            gross_pnl = _q8(
+                calculate_leg_gross_pnl(
+                    entry_price=avg_entry,
+                    exit_price=avg_exit,
+                    qty=total_exit_qty,
+                    contract_size=contract_size,
+                    direction=direction,
+                    profit_calc_mode=profit_calc_mode,
+                    quote_to_account_rate=eff_q_rate,
+                    quote_currency=quote_currency,
+                    base_currency=base_currency,
+                    account_currency=account_currency,
+                )
+            )
         else:
             gross_pnl = Decimal("0")
 
@@ -230,10 +331,11 @@ def _reconstruct_hedging(
                 other_fees=_q8(other_fees),
                 taxes=_q8(taxes),
                 net_pnl=net_pnl,
-                broker_reported_pnl=_q8(broker_pnl_sum) if has_broker_pnl else None,
+                broker_reported_pnl=_q8(total_broker_pnl) if has_broker_pnl else None,
                 is_breakeven=is_closed and net_pnl == Decimal("0"),
                 execution_ids=execution_ids,
                 position_key=pos_key,
+                quote_to_account_rate=eff_q_rate,
             )
         )
 
@@ -246,6 +348,12 @@ def _reconstruct_netting(
     *,
     contract_size: Decimal,
     cost_basis_method: Literal["weighted_avg", "fifo"],
+    profit_calc_mode: ProfitCalcMode = "cfd",
+    quote_to_account_rate: Decimal | None = None,
+    quote_currency: str | None = None,
+    base_currency: str | None = None,
+    account_currency: str | None = None,
+    resolve_quote_rate: Callable[[datetime], Decimal | None] | None = None,
 ) -> list[ReconstructedRoundTrip]:
     completed: list[ReconstructedRoundTrip] = []
     active: _ActiveNettingRoundTrip | None = None
@@ -283,8 +391,7 @@ def _reconstruct_netting(
                 execution_ids=[ex_id],
             )
             if broker_pnl is not None:
-                active.has_broker_pnl = True
-                active.broker_pnl_sum += broker_pnl
+                active.opening_broker_pnl_sum += broker_pnl
             continue
 
         # Case 2: Same direction -> scale-in
@@ -298,8 +405,7 @@ def _reconstruct_netting(
             active.taxes += taxes
             active.execution_ids.append(ex_id)
             if broker_pnl is not None:
-                active.has_broker_pnl = True
-                active.broker_pnl_sum += broker_pnl
+                active.opening_broker_pnl_sum += broker_pnl
             continue
 
         # Case 3: Opposite direction -> partial close, full close, or reversal
@@ -314,18 +420,33 @@ def _reconstruct_netting(
 
         broker_close: Decimal | None = None
         broker_rev: Decimal | None = None
+        active.closing_legs_count += 1
         if broker_pnl is not None:
             broker_close, broker_rev = _split_proportionally(broker_pnl, close_qty, ex_qty)
-            active.has_broker_pnl = True
+            active.closing_legs_with_pnl += 1
             active.broker_pnl_sum += broker_close
 
-        sign = Decimal("1") if active.direction == "long" else Decimal("-1")
+        eff_q_rate = (
+            resolve_quote_rate(ex["event_time"])
+            if resolve_quote_rate is not None
+            else quote_to_account_rate
+        )
+        active.last_quote_rate = eff_q_rate
 
         if cost_basis_method == "weighted_avg":
             open_notional = sum((lot.qty * lot.price for lot in active.open_lots), Decimal("0"))
             avg_open_price = open_notional / open_qty
-            active.realized_gross_pnl += (
-                (ex_price - avg_open_price) * close_qty * contract_size * sign
+            active.realized_gross_pnl += calculate_leg_gross_pnl(
+                entry_price=avg_open_price,
+                exit_price=ex_price,
+                qty=close_qty,
+                contract_size=contract_size,
+                direction=active.direction,
+                profit_calc_mode=profit_calc_mode,
+                quote_to_account_rate=eff_q_rate,
+                quote_currency=quote_currency,
+                base_currency=base_currency,
+                account_currency=account_currency,
             )
             remaining_after = open_qty - close_qty
             active.open_lots.clear()
@@ -337,7 +458,18 @@ def _reconstruct_netting(
             while to_consume > 0 and active.open_lots:
                 head = active.open_lots[0]
                 used = min(head.qty, to_consume)
-                active.realized_gross_pnl += (ex_price - head.price) * used * contract_size * sign
+                active.realized_gross_pnl += calculate_leg_gross_pnl(
+                    entry_price=head.price,
+                    exit_price=ex_price,
+                    qty=used,
+                    contract_size=contract_size,
+                    direction=active.direction,
+                    profit_calc_mode=profit_calc_mode,
+                    quote_to_account_rate=eff_q_rate,
+                    quote_currency=quote_currency,
+                    base_currency=base_currency,
+                    account_currency=account_currency,
+                )
                 head.qty -= used
                 to_consume -= used
                 if head.qty == 0:
@@ -371,10 +503,11 @@ def _reconstruct_netting(
                 execution_ids=[ex_id],
             )
             if broker_rev is not None:
-                active.has_broker_pnl = True
-                active.broker_pnl_sum += broker_rev
+                active.opening_broker_pnl_sum += broker_rev
 
     if active is not None:
+        if active.last_quote_rate is None and resolve_quote_rate is not None:
+            active.last_quote_rate = resolve_quote_rate(active.open_time)
         completed.append(_finalize_netting_roundtrip(active, is_closed=False))
 
     return completed
@@ -386,6 +519,12 @@ def reconstruct_roundtrips(
     contract_size: Decimal,
     accounting_mode: Literal["hedging", "netting"],
     cost_basis_method: Literal["weighted_avg", "fifo"] = "weighted_avg",
+    profit_calc_mode: ProfitCalcMode = "cfd",
+    quote_to_account_rate: Decimal | None = None,
+    quote_currency: str | None = None,
+    base_currency: str | None = None,
+    account_currency: str | None = None,
+    resolve_quote_rate: Callable[[datetime], Decimal | None] | None = None,
 ) -> list[ReconstructedRoundTrip]:
     """Reconstruct deterministic round-trip trades from raw/normalized executions."""
     if not executions:
@@ -395,11 +534,26 @@ def reconstruct_roundtrips(
 
     sorted_executions = sorted(executions, key=_execution_sort_key)
     if accounting_mode == "hedging":
-        return _reconstruct_hedging(sorted_executions, contract_size=contract_size)
+        return _reconstruct_hedging(
+            sorted_executions,
+            contract_size=contract_size,
+            profit_calc_mode=profit_calc_mode,
+            quote_to_account_rate=quote_to_account_rate,
+            quote_currency=quote_currency,
+            base_currency=base_currency,
+            account_currency=account_currency,
+            resolve_quote_rate=resolve_quote_rate,
+        )
     return _reconstruct_netting(
         sorted_executions,
         contract_size=contract_size,
         cost_basis_method=cost_basis_method,
+        profit_calc_mode=profit_calc_mode,
+        quote_to_account_rate=quote_to_account_rate,
+        quote_currency=quote_currency,
+        base_currency=base_currency,
+        account_currency=account_currency,
+        resolve_quote_rate=resolve_quote_rate,
     )
 
 

@@ -65,7 +65,10 @@ async def bootstrap_owner_from_env(db: Any, settings: Settings) -> bool:
         )
         for sess in existing_sessions:
             await db["auth_sessions"].delete_one({"_id": sess["_id"]})
-        logger.info("Reset owner credentials from environment", email=target_email)
+        logger.warning(
+            "Reset owner credentials and revoked existing sessions via BOOTSTRAP_OWNER_RESET",
+            email=target_email,
+        )
         return True
 
     doc = {

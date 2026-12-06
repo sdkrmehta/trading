@@ -24,6 +24,7 @@ from app.models.replay import (
     WhatIfComparison,
 )
 from app.services.account_service import DomainError, get_user_account, parse_oid
+from app.services.fx_service import resolve_quote_to_account_rate
 from app.services.import_parser import parse_datetime_cell
 from app.services.replay_engine import ParsedCandle, parse_ohlc_csv, simulate_trade_replay
 from app.services.trade_service import get_trade_detail
@@ -263,13 +264,13 @@ async def fetch_exness_candles_for_trade(
     )
 
 
-async def _load_contract_size(
+async def _load_instrument_spec(
     db: Any,
     *,
     user_id: ObjectId,
     symbol: str,
     instrument_id: str | None,
-) -> Decimal:
+) -> tuple[Decimal, dict[str, Any]]:
     if instrument_id:
         inst = await db["instruments"].find_one(
             {
@@ -278,7 +279,7 @@ async def _load_contract_size(
             }
         )
         if inst and inst.get("contract_size") is not None:
-            return to_decimal(inst["contract_size"])
+            return to_decimal(inst["contract_size"]), inst
 
     by_symbol = await db["instruments"].find_one(
         {
@@ -287,8 +288,13 @@ async def _load_contract_size(
         }
     )
     if by_symbol and by_symbol.get("contract_size") is not None:
-        return to_decimal(by_symbol["contract_size"])
-    return Decimal("1")
+        return to_decimal(by_symbol["contract_size"]), by_symbol
+    return Decimal("1"), {
+        "canonical_symbol": symbol.upper(),
+        "profit_calc_mode": "cfd",
+        "quote_currency": None,
+        "base_currency": None,
+    }
 
 
 async def run_trade_replay_simulation(
@@ -320,18 +326,14 @@ async def run_trade_replay_simulation(
         .sort("timestamp", 1)
         .to_list(length=5000)
     )
+    outside_window_count = 0
     if not candle_docs:
-        candle_docs = (
-            await db["market_candles"]
-            .find(
-                {
-                    "user_id": user_id,
-                    "symbol": symbol,
-                    "timeframe": request.timeframe,
-                }
-            )
-            .sort("timestamp", 1)
-            .to_list(length=1000)
+        outside_window_count = await db["market_candles"].count_documents(
+            {
+                "user_id": user_id,
+                "symbol": symbol,
+                "timeframe": request.timeframe,
+            }
         )
 
     parsed_candles = [
@@ -349,9 +351,22 @@ async def run_trade_replay_simulation(
     provenance_set = sorted({str(d.get("source", "csv_import")) for d in candle_docs})
     license_list = sorted({str(d.get("license_note", "Historical OHLC bar")) for d in candle_docs})
 
-    contract_size = await _load_contract_size(
+    contract_size, inst_doc = await _load_instrument_spec(
         db, user_id=user_id, symbol=symbol, instrument_id=trade.instrument_id
     )
+    account_doc = await get_user_account(db, user_id=user_id, account_id=trade.account_id)
+    profit_mode = inst_doc.get("profit_calc_mode", "cfd")
+    quote_ccy = inst_doc.get("quote_currency")
+    base_ccy = inst_doc.get("base_currency")
+    acct_ccy = account_doc.get("account_currency") or trade.currency
+    q_rate = await resolve_quote_to_account_rate(
+        db,
+        user_id=user_id,
+        instrument=inst_doc,
+        account=account_doc,
+        at_utc=trade.close_time or open_time,
+    )
+
     entry_price = trade.avg_entry_price
     qty = trade.total_entry_qty
     actual_net_pnl = trade.net_pnl
@@ -385,7 +400,28 @@ async def run_trade_replay_simulation(
         slippage_points=request.slippage_points,
         simulated_commission=request.simulated_commission,
         conservative_stop_first=request.conservative_stop_first,
+        profit_calc_mode=profit_mode,
+        quote_to_account_rate=q_rate,
+        quote_currency=quote_ccy,
+        base_currency=base_ccy,
+        account_currency=acct_ccy,
     )
+    limitations = list(sim.limitations)
+    if outside_window_count > 0:
+        limitations.append(
+            f"{outside_window_count} stored {request.timeframe} bars for {symbol} fall outside "
+            f"this trade's window ({window_start.isoformat()} to {window_end.isoformat()})."
+        )
+    if (
+        quote_ccy
+        and acct_ccy
+        and str(quote_ccy).upper() != str(acct_ccy).upper()
+        and q_rate is None
+    ):
+        limitations.append(
+            f"No FX rate found for {quote_ccy}/{acct_ccy} at trade time; "
+            "replay P&L may use price-time conversion."
+        )
 
     fill_markers = [
         ReplayFillMarker(
@@ -403,6 +439,10 @@ async def run_trade_replay_simulation(
     assumptions = {
         "timeframe": request.timeframe,
         "contract_size": decimal_to_str(contract_size),
+        "profit_calc_mode": str(profit_mode),
+        "quote_to_account_rate": (
+            decimal_to_str(q_rate) if q_rate is not None else "price_or_unconverted"
+        ),
         "slippage_points": decimal_to_str(request.slippage_points),
         "simulated_fees": decimal_to_str(sim.simulated_fees),
         "same_bar_ordering": (
@@ -435,5 +475,5 @@ async def run_trade_replay_simulation(
         license_notices=license_list
         or ["No market data loaded. Import OHLC CSV or fetch eligible Exness candles."],
         assumptions=assumptions,
-        limitations=sim.limitations,
+        limitations=limitations,
     )

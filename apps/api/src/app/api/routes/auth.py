@@ -6,8 +6,10 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 
 from app.api.deps import (
     AuthenticatedPrincipal,
+    _extract_bearer_token,
     enforce_origin_on_mutation,
     get_app_settings,
+    get_auth_ip_rate_limiter,
     get_client_ip_hash,
     get_current_principal,
     get_db,
@@ -28,6 +30,7 @@ from app.services.auth_service import (
     get_auth_status,
     login_user,
     register_member,
+    resolve_user_by_session_token,
     revoke_session,
     setup_owner,
     update_user_profile,
@@ -134,9 +137,12 @@ async def login(
     settings: Settings = Depends(get_app_settings),
     db: Any = Depends(get_db),
     limiter: SlidingWindowRateLimiter = Depends(get_rate_limiter),
+    ip_limiter: SlidingWindowRateLimiter = Depends(get_auth_ip_rate_limiter),
 ) -> UserPublic:
     enforce_origin_on_mutation(request, settings)
     ip_hash = get_client_ip_hash(request, settings)
+    ip_rate_key = f"login_ip:{ip_hash or 'unknown'}"
+    await _enforce_rate_limit(ip_limiter, ip_rate_key)
     rate_key = f"login:{ip_hash or 'unknown'}:{payload.email.strip().lower()}"
     await _enforce_rate_limit(limiter, rate_key)
 
@@ -161,19 +167,23 @@ async def login(
 async def logout(
     request: Request,
     response: Response,
-    principal: AuthenticatedPrincipal = Depends(get_current_principal),
     settings: Settings = Depends(get_app_settings),
     db: Any = Depends(get_db),
 ) -> None:
-    if principal.session_token:
-        await revoke_session(
-            db,
-            settings,
-            principal.session_token,
-            user_id=principal.user_id,
-            request_id=get_request_id(request),
-            ip_hash=get_client_ip_hash(request, settings),
-        )
+    enforce_origin_on_mutation(request, settings)
+    raw_token = request.cookies.get(settings.session_cookie_name) or _extract_bearer_token(request)
+    if raw_token:
+        resolved = await resolve_user_by_session_token(db, settings, raw_token)
+        if resolved is not None:
+            user_doc, _session_doc = resolved
+            await revoke_session(
+                db,
+                settings,
+                raw_token,
+                user_id=user_doc["_id"],
+                request_id=get_request_id(request),
+                ip_hash=get_client_ip_hash(request, settings),
+            )
     response.delete_cookie(
         key=settings.session_cookie_name,
         path="/",

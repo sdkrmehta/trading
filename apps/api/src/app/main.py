@@ -63,6 +63,19 @@ def create_app(
         max_attempts=settings.auth_rate_limit_max_attempts,
         window_seconds=settings.auth_rate_limit_window_seconds,
     )
+    auth_ip_max = (
+        settings.auth_ip_rate_limit_max_attempts
+        if settings.auth_ip_rate_limit_max_attempts is not None
+        else max(settings.auth_rate_limit_max_attempts * 3, 25)
+    )
+    auth_ip_rate_limiter = SlidingWindowRateLimiter(
+        max_attempts=auth_ip_max,
+        window_seconds=settings.auth_rate_limit_window_seconds,
+    )
+    heavy_rate_limiter = SlidingWindowRateLimiter(
+        max_attempts=settings.heavy_rate_limit_max_attempts,
+        window_seconds=settings.heavy_rate_limit_window_seconds,
+    )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -103,6 +116,8 @@ def create_app(
     app.state.ai_gateway = ai_gateway
     app.state.fx_transport = fx_transport_override
     app.state.rate_limiter = rate_limiter
+    app.state.auth_ip_rate_limiter = auth_ip_rate_limiter
+    app.state.heavy_rate_limiter = heavy_rate_limiter
     app.state.indexes_ready = False
 
     app.add_middleware(
@@ -110,7 +125,7 @@ def create_app(
         allow_origins=settings.cors_origins,
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
+        allow_headers=["Authorization", "Content-Type", "X-Request-ID", "X-Requested-With"],
     )
 
     @app.exception_handler(DomainError)
@@ -147,8 +162,16 @@ def create_app(
         response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
         if settings.app_env in ("staging", "production"):
             response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
-        if request.url.path.startswith("/api/v1/auth") or request.url.path.startswith(
-            "/api/v1/audit-logs"
+        if request.url.path.startswith(
+            (
+                "/api/v1/auth",
+                "/api/v1/audit-logs",
+                "/api/v1/exports",
+                "/api/v1/trades",
+                "/api/v1/accounts",
+                "/api/v1/ai",
+                "/api/v1/connectors",
+            )
         ):
             response.headers["Cache-Control"] = "no-store"
         return response

@@ -546,12 +546,37 @@ def compute_equity_and_kpis(
 
     # Daily return series for Sharpe & Sortino (over active trading days)
     daily_returns: list[float] = []
-    running_eq = float(starting_balance) if starting_balance > Decimal("0") else 10000.0
-    for day_key in sorted(daily_pnl_by_date.keys()):
-        day_pnl = float(daily_pnl_by_date[day_key])
-        denom = running_eq if running_eq > 0 else 10000.0
-        daily_returns.append(day_pnl / denom)
-        running_eq += day_pnl
+    sample_warnings: list[str] = []
+    if starting_balance > Decimal("0"):
+        baseline_capital = float(starting_balance)
+    else:
+        baseline_capital = float(
+            sum(
+                (
+                    to_decimal(cm["amount"])
+                    if str(cm["movement_type"]) not in ("withdrawal", "fee_adjustment")
+                    else -to_decimal(cm["amount"])
+                )
+                for cm in cash_movements
+            )
+        )
+
+    if baseline_capital > 0:
+        running_eq = baseline_capital
+        for day_key in sorted(daily_pnl_by_date.keys()):
+            if running_eq <= 0:
+                daily_returns.clear()
+                sample_warnings.append(
+                    "Sharpe/Sortino omitted: running capital became non-positive."
+                )
+                break
+            day_pnl = float(daily_pnl_by_date[day_key])
+            daily_returns.append(day_pnl / running_eq)
+            running_eq += day_pnl
+    elif daily_pnl_by_date:
+        sample_warnings.append(
+            "Sharpe/Sortino omitted: positive starting balance or deposit capital required."
+        )
 
     sharpe: Decimal | None = None
     sortino: Decimal | None = None
@@ -585,8 +610,7 @@ def compute_equity_and_kpis(
         else None
     )
 
-    sample_warnings: list[str] = []
-    if total_closed > 0 and trading_days < 20:
+    if total_closed > 0 and trading_days >= 1 and trading_days < 20:
         sample_warnings.append(
             f"Small daily sample ({trading_days} trading days < 20): Sharpe/Sortino are noisy."
         )
@@ -885,6 +909,33 @@ def build_risk_execution_analytics(
         closed_trades,
         key_fn=lambda t: str(t["provenance"]),
     )
+    by_emotion = _group_trades_into_slices(
+        closed_trades,
+        key_fn=lambda t: (
+            str(
+                (t.get("psychology") or {}).get("emotion_pre")
+                or (t.get("psychology") or {}).get("emotion_during")
+                or "Unrecorded"
+            ).strip()
+            or "Unrecorded"
+        ),
+    )
+    by_confidence = _group_trades_into_slices(
+        closed_trades,
+        key_fn=lambda t: (
+            f"{(t.get('psychology') or {}).get('confidence_score')}/5"
+            if (t.get("psychology") or {}).get("confidence_score") is not None
+            else "Unrated"
+        ),
+    )
+    mistake_buckets: dict[str, list[Mapping[str, Any]]] = {}
+    for t in closed_trades:
+        for tag in t.get("tags", []):
+            if tag.get("tag_type") in ("mistake", "emotion"):
+                t_key = f"{tag.get('tag_type')}:{tag.get('value')}"
+                mistake_buckets.setdefault(t_key, []).append(t)
+    by_mistake_tag = [_compute_slice_item(k, k, rows) for k, rows in mistake_buckets.items()]
+    by_mistake_tag.sort(key=lambda i: i.net_pnl, reverse=True)
 
     return RiskExecutionAnalyticsResponse(
         assumptions=assumptions,
@@ -896,4 +947,7 @@ def build_risk_execution_analytics(
         by_instrument=by_instrument,
         by_asset_class=by_asset_class,
         by_provenance=by_provenance,
+        by_emotion=by_emotion,
+        by_confidence=by_confidence,
+        by_mistake_tag=by_mistake_tag,
     )

@@ -184,6 +184,7 @@ async def test_phase7_candle_import_replay_exness_guard_backup_worker_and_prod_h
         fx_transport_override=fx_transport,
         exness_transport_factory=exness_transport_factory,
         base_url="https://testserver",
+        client_headers={"Origin": "https://testserver"},
     ) as (client, mongo_mgr, settings):
         setup_res = await client.post(
             "/api/v1/auth/setup",

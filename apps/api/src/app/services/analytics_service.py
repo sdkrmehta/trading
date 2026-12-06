@@ -77,9 +77,13 @@ async def _load_analytics_context(
         trade_query["close_time"] = time_cond
 
     closed_query = {**trade_query, "status": "closed"}
-    open_query: dict[str, Any] = {"user_id": user_id, "status": "open"}
-    if acct_oid is not None:
-        open_query["account_id"] = acct_oid
+    open_query: dict[str, Any] = {
+        k: v for k, v in trade_query.items() if k != "close_time"
+    }
+    open_query["status"] = "open"
+    if date_to is not None:
+        dt_to_open = date_to.replace(tzinfo=UTC) if date_to.tzinfo is None else date_to
+        open_query["open_time"] = {"$lte": dt_to_open}
 
     closed_trades = await db["positions_roundtrips"].find(closed_query).to_list(length=50000)
     open_count = await db["positions_roundtrips"].count_documents(open_query)
@@ -121,7 +125,7 @@ async def _load_analytics_context(
             if p.get("planned_entry") is not None:
                 planned_entries[str(p["_id"])] = to_decimal(p["planned_entry"])
 
-    fx_resolver = await load_fx_resolver(db) if reporting_currency else None
+    fx_resolver = await load_fx_resolver(db, user_id=user_id) if reporting_currency else None
     norm_trades, norm_cash, eff_starting, fx_meta = prepare_analytics_dataset(
         closed_trades=closed_trades,
         cash_movements=cash_movements,

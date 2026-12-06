@@ -7,10 +7,11 @@ from typing import Any
 
 import structlog
 from bson import ObjectId
-from fastapi import Depends, HTTPException, Request, status
+from fastapi import Depends, HTTPException, Request, UploadFile, status
 
 from app.core.config import Settings, normalize_origin_url
 from app.core.security import SlidingWindowRateLimiter, hash_ip
+from app.services.account_service import DomainError
 from app.services.auth_service import resolve_user_by_session_token
 
 logger = structlog.get_logger(__name__)
@@ -37,6 +38,37 @@ def get_rate_limiter(request: Request) -> SlidingWindowRateLimiter:
     return limiter
 
 
+def get_auth_ip_rate_limiter(request: Request) -> SlidingWindowRateLimiter:
+    limiter: SlidingWindowRateLimiter = request.app.state.auth_ip_rate_limiter
+    return limiter
+
+
+def enforce_heavy_rate_limit(scope: str) -> Any:
+    """Dependency enforcing per-user/IP sliding-window limits on expensive endpoints."""
+
+    async def _guard(
+        request: Request,
+        settings: Settings = Depends(get_app_settings),
+        principal: AuthenticatedPrincipal = Depends(get_current_principal),
+    ) -> AuthenticatedPrincipal:
+        limiter: SlidingWindowRateLimiter | None = getattr(
+            request.app.state, "heavy_rate_limiter", None
+        )
+        if limiter is not None:
+            ip_hash = get_client_ip_hash(request, settings) or "unknown"
+            key = f"{scope}:{principal.user_id}:{ip_hash}"
+            allowed, retry_after = await limiter.check_and_record(key)
+            if not allowed:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Rate limit exceeded for this operation. Please retry shortly.",
+                    headers={"Retry-After": str(retry_after)},
+                )
+        return principal
+
+    return _guard
+
+
 def get_request_id(request: Request) -> str | None:
     req_id = getattr(request.state, "request_id", None)
     return str(req_id) if req_id is not None else None
@@ -44,7 +76,12 @@ def get_request_id(request: Request) -> str | None:
 
 def get_client_ip_hash(request: Request, settings: Settings) -> str | None:
     forwarded_for = request.headers.get("x-forwarded-for")
-    client_ip = forwarded_for.split(",")[0].strip() if forwarded_for else None
+    hops = (
+        [part.strip() for part in forwarded_for.split(",") if part.strip()]
+        if forwarded_for
+        else []
+    )
+    client_ip = hops[-1] if hops else (request.headers.get("x-real-ip") or "").strip() or None
     if not client_ip and request.client is not None:
         client_ip = request.client.host
     return hash_ip(client_ip, settings.session_secret.get_secret_value())
@@ -72,9 +109,17 @@ def _has_verified_proxy_origin(
 
 
 def enforce_origin_on_mutation(request: Request, settings: Settings) -> None:
-    """Validate Origin/Referer on browser mutating requests to mitigate CSRF."""
+    """Validate Origin/Referer/CSRF headers on mutating requests to mitigate CSRF."""
     if request.method in ("GET", "HEAD", "OPTIONS"):
         return
+
+    sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if sec_fetch_site == "cross-site":
+        logger.warning("Blocked cross-site mutating request via Sec-Fetch-Site")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cross-site mutation not permitted",
+        )
 
     origin = request.headers.get("origin")
     referer = request.headers.get("referer")
@@ -83,6 +128,9 @@ def enforce_origin_on_mutation(request: Request, settings: Settings) -> None:
         for item in settings.cors_origins
         if (norm := normalize_origin_url(item))
     }
+
+    has_session_cookie = bool(request.cookies.get(settings.session_cookie_name))
+    has_bearer_only = bool(_extract_bearer_token(request)) and not has_session_cookie
 
     if origin:
         norm_origin = normalize_origin_url(origin)
@@ -116,6 +164,21 @@ def enforce_origin_on_mutation(request: Request, settings: Settings) -> None:
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Referer origin not permitted",
             )
+        return
+
+    if (
+        settings.app_env in ("staging", "production")
+        and not has_bearer_only
+        and (request.headers.get("x-requested-with") or "").strip() != "TradingJournal"
+    ):
+        logger.warning(
+            "Blocked mutating request missing Origin/Referer in strict environment",
+            path=request.url.path,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Origin or Referer header required",
+        )
 
 
 def _extract_bearer_token(request: Request) -> str | None:
@@ -155,3 +218,27 @@ async def get_current_principal(
         user_doc=user_doc,
         session_token=raw_token,
     )
+
+
+async def read_upload_bytes_limited(
+    upload: UploadFile,
+    *,
+    max_bytes: int,
+    error_message: str,
+    chunk_size: int = 262_144,
+) -> bytes:
+    """Read an uploaded file in bounded chunks so oversized payloads fail fast without OOM."""
+    if upload.size is not None and upload.size > max_bytes:
+        raise DomainError(error_message, status_code=413)
+
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await upload.read(chunk_size)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise DomainError(error_message, status_code=413)
+        chunks.append(chunk)
+    return b"".join(chunks)

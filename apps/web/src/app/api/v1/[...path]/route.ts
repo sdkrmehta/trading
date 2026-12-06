@@ -3,6 +3,9 @@ import { NextRequest, NextResponse } from "next/server";
 
 export const dynamic = "force-dynamic";
 
+const MAX_PROXY_BODY_BYTES = 55 * 1024 * 1024;
+const VALID_HOST_HEADER_RE = /^[a-zA-Z0-9.-]+(:\d{1,5})?$/;
+
 function getApiBaseUrl(): string {
   const configured = process.env.API_BASE_URL?.trim();
   if (configured) {
@@ -27,6 +30,26 @@ function normalizeOrigin(raw: string | null | undefined): string | null {
   }
 }
 
+function getConfiguredAllowedHosts(): Set<string> | null {
+  const rawSources = [
+    ...(process.env.ALLOWED_ORIGINS || "").split(","),
+    process.env.APP_PUBLIC_URL || "",
+    process.env.RENDER_EXTERNAL_URL || "",
+  ];
+  const hosts = new Set<string>();
+  for (const item of rawSources) {
+    const origin = normalizeOrigin(item);
+    if (origin) {
+      hosts.add(new URL(origin).host.toLowerCase());
+    }
+  }
+  const renderHost = (process.env.RENDER_EXTERNAL_HOSTNAME || "").trim().toLowerCase();
+  if (renderHost && VALID_HOST_HEADER_RE.test(renderHost)) {
+    hosts.add(renderHost);
+  }
+  return hosts.size > 0 ? hosts : null;
+}
+
 function resolveRequestOrigin(request: NextRequest): string | null {
   const rawForwardedProto = (request.headers.get("x-forwarded-proto") || "")
     .split(",")[0]
@@ -39,19 +62,72 @@ function resolveRequestOrigin(request: NextRequest): string | null {
       : fallbackProto;
 
   const rawHost = (request.headers.get("host") || "").split(",")[0].trim();
-  const rawForwardedHost = (request.headers.get("x-forwarded-host") || "")
-    .split(",")[0]
-    .trim();
+  const rawForwardedHost =
+    (request.headers.get("x-forwarded-host") || "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .pop() || "";
   const isInternalHost =
     !rawHost ||
     rawHost.startsWith("127.0.0.1") ||
     rawHost.startsWith("localhost") ||
     rawHost.startsWith("0.0.0.0");
-  const host = !isInternalHost ? rawHost : rawForwardedHost || rawHost;
-  if (!host || (proto !== "http" && proto !== "https")) {
+
+  let host = rawHost;
+  if (isInternalHost && rawForwardedHost && VALID_HOST_HEADER_RE.test(rawForwardedHost)) {
+    const allowedHosts = getConfiguredAllowedHosts();
+    if (allowedHosts) {
+      if (!allowedHosts.has(rawForwardedHost.toLowerCase())) {
+        return null;
+      }
+      host = rawForwardedHost;
+    } else if (process.env.NODE_ENV !== "production") {
+      host = rawForwardedHost;
+    } else {
+      return null;
+    }
+  }
+  if (!host || !VALID_HOST_HEADER_RE.test(host) || (proto !== "http" && proto !== "https")) {
     return null;
   }
   return normalizeOrigin(`${proto}://${host}`);
+}
+
+async function readBoundedBody(
+  request: NextRequest,
+  maxBytes: number
+): Promise<{ body: Uint8Array; tooLarge: boolean }> {
+  const stream = request.body;
+  if (!stream) {
+    return { body: new Uint8Array(0), tooLarge: false };
+  }
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel();
+          return { body: new Uint8Array(0), tooLarge: true };
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { body: merged, tooLarge: false };
 }
 
 async function proxyRequest(
@@ -59,7 +135,32 @@ async function proxyRequest(
   context: { params: Promise<{ path: string[] }> }
 ): Promise<NextResponse> {
   const { path } = await context.params;
+  for (const segment of path) {
+    let decoded = segment;
+    try {
+      decoded = decodeURIComponent(segment);
+    } catch {
+      return NextResponse.json({ detail: "Invalid API path encoding" }, { status: 400 });
+    }
+    if (
+      !segment ||
+      segment === "." ||
+      segment === ".." ||
+      decoded === "." ||
+      decoded === ".." ||
+      decoded.includes("..") ||
+      decoded.includes("/") ||
+      decoded.includes("\\") ||
+      decoded.includes("\0")
+    ) {
+      return NextResponse.json({ detail: "Invalid API path segment" }, { status: 400 });
+    }
+  }
+
   const targetUrl = new URL(`${getApiBaseUrl()}/api/v1/${path.join("/")}`);
+  if (!targetUrl.pathname.startsWith("/api/v1/")) {
+    return NextResponse.json({ detail: "Invalid API target path" }, { status: 400 });
+  }
   targetUrl.search = request.nextUrl.search;
 
   const headers = new Headers();
@@ -71,6 +172,8 @@ async function proxyRequest(
     "referer",
     "user-agent",
     "x-request-id",
+    "x-requested-with",
+    "sec-fetch-site",
     "authorization",
     "x-forwarded-for",
     "x-forwarded-proto",
@@ -95,7 +198,8 @@ async function proxyRequest(
 
   const isMutation = !["GET", "HEAD", "OPTIONS"].includes(request.method.toUpperCase());
   const sessionSecret = process.env.SESSION_SECRET?.trim();
-  if (isMutation && sessionSecret) {
+  const secFetchSite = (request.headers.get("sec-fetch-site") || "").trim().toLowerCase();
+  if (isMutation && sessionSecret && secFetchSite !== "cross-site") {
     const targetOrigin = resolveRequestOrigin(request);
     const rawOrigin = request.headers.get("origin");
     const claimedOrigin = rawOrigin
@@ -111,7 +215,24 @@ async function proxyRequest(
   }
 
   const hasBody = !["GET", "HEAD"].includes(request.method);
-  const body = hasBody ? await request.arrayBuffer() : undefined;
+  let body: BodyInit | undefined;
+  if (hasBody) {
+    const declaredLen = Number(request.headers.get("content-length") || "0");
+    if (Number.isFinite(declaredLen) && declaredLen > MAX_PROXY_BODY_BYTES) {
+      return NextResponse.json(
+        { detail: "Request payload exceeds 55 MB proxy limit" },
+        { status: 413 }
+      );
+    }
+    const readRes = await readBoundedBody(request, MAX_PROXY_BODY_BYTES);
+    if (readRes.tooLarge) {
+      return NextResponse.json(
+        { detail: "Request payload exceeds 55 MB proxy limit" },
+        { status: 413 }
+      );
+    }
+    body = readRes.body.byteLength > 0 ? Buffer.from(readRes.body) : undefined;
+  }
 
   let upstream: Response;
   try {
@@ -136,6 +257,7 @@ async function proxyRequest(
     "content-length",
     "cache-control",
     "x-request-id",
+    "x-backup-sha256",
     "retry-after",
   ];
   for (const name of passThroughHeaders) {
@@ -167,8 +289,7 @@ async function proxyRequest(
     });
   }
 
-  const responseBody = await upstream.arrayBuffer();
-  return new NextResponse(responseBody, {
+  return new NextResponse(upstream.body ?? null, {
     status: upstream.status,
     headers: responseHeaders,
   });

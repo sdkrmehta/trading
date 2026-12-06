@@ -219,6 +219,7 @@ COLLECTION_INDEXES: dict[str, list[IndexModel]] = {
     "fx_rates": [
         IndexModel(
             [
+                ("user_id", ASCENDING),
                 ("base_currency", ASCENDING),
                 ("quote_currency", ASCENDING),
                 ("rate_time", DESCENDING),

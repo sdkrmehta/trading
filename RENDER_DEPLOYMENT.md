@@ -98,11 +98,14 @@ At minimum, supply these before deploying:
 | `COOKIE_SECURE` | Optional *(auto `true` in prod)* | Override `Secure` cookie flag (`false` only for local HTTP Docker testing) | Leave blank in Render (`true` in prod) | `true` |
 | `AUTH_RATE_LIMIT_MAX_ATTEMPTS` | Optional *(default `10`)* | Max login/setup attempts per sliding window (`1`–`200`) | Static config | `10` |
 | `AUTH_RATE_LIMIT_WINDOW_SECONDS` | Optional *(default `300`)* | Auth rate-limiter sliding window in seconds (`10`–`3600`) | Static config | `300` |
+| `HEAVY_RATE_LIMIT_MAX_ATTEMPTS` | Optional *(default `60`)* | Max heavy AI/upload/import/export requests per window (`1`–`2000`) | Static config | `60` |
+| `HEAVY_RATE_LIMIT_WINDOW_SECONDS` | Optional *(default `60`)* | Heavy endpoint rate-limiter window in seconds (`5`–`3600`) | Static config | `60` |
 | `ALLOW_OPEN_REGISTRATION` | Optional *(default `false`)* | Allow public `/api/v1/auth/register` signups (`false` for private single-owner use) | Static config | `false` |
 | `BOOTSTRAP_OWNER_EMAIL` | Optional | Auto-creates initial owner on startup when `users` collection has 0 documents | Your owner email address | `trader@example.com` |
 | `BOOTSTRAP_OWNER_PASSWORD` | Optional | Initial owner password (min 10 chars; must pair with `BOOTSTRAP_OWNER_EMAIL`) | Choose strong unique password (>= 10 chars) | `StrongPassphrase!2026` |
 | `BOOTSTRAP_OWNER_TIMEZONE` | Optional *(default `UTC`)* | IANA timezone assigned to bootstrapped owner | Standard IANA TZ name | `Asia/Kolkata` |
 | `BOOTSTRAP_OWNER_BASE_CURRENCY` | Optional *(default `USD`)* | 3-letter ISO base reporting currency for bootstrapped owner | Standard ISO-4217 3-letter code | `USD` |
+| `BOOTSTRAP_OWNER_RESET` | Optional *(default `false`)* | **Emergency recovery only:** overwrites existing owner email/password & clears sessions on startup; revert to `false` immediately after recovery | Static config | `false` |
 | `AI_DEFAULT_PROVIDER` | Optional *(default `gemini`)* | Default AI provider (`gemini`, `groq`, or `openrouter`) | Static choice | `gemini` |
 | `AI_DEFAULT_MODEL` | Optional *(default `gemini-3.8-flash`)* | Default model ID for the selected AI provider | Provider model catalog | `gemini-3.8-flash` |
 | `GEMINI_API_KEY` | Optional | Google Gemini API key for chart vision extraction, trade reviews & AI Coach | Google AI Studio -> Get API key | `AIzaSy...` |
@@ -193,7 +196,7 @@ python -c "import secrets; print(secrets.token_urlsafe(48))"
 ```bash
 python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
 ```
-> **CRITICAL**: Back up your `CREDENTIALS_ENCRYPTION_KEY` in a password manager! Changing or losing this key makes existing encrypted broker/AI credentials in MongoDB and previously downloaded `.json.gz.enc` backups unreadable.
+> **CRITICAL & Key Rotation**: Back up your `CREDENTIALS_ENCRYPTION_KEY` in a password manager! To rotate keys without downtime, set `CREDENTIALS_ENCRYPTION_KEY=<NEW_FERNET_KEY>,<OLD_FERNET_KEY>` (comma-separated): new encryptions and `.enc` backups use the primary (first) key, while existing encrypted broker/AI credentials and `.enc` archives remain decryptable under any key in the list.
 
 ### 3. Generate Optional Ed25519 Key Pair (for Exness API)
 ```bash

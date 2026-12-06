@@ -412,12 +412,25 @@ def _json_safe(obj: Any) -> Any:
     return obj
 
 
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _sanitize_csv_cell(value: str) -> str:
+    """Neutralize spreadsheet formula-injection triggers (CWE-1236) in exported text cells."""
+    if not value:
+        return value
+    stripped = value.lstrip()
+    if value[0] in _CSV_FORMULA_PREFIXES or (stripped and stripped[0] in _CSV_FORMULA_PREFIXES):
+        return f"'{value}"
+    return value
+
+
 async def export_trades_csv(db: Any, *, user_id: ObjectId) -> str:
     docs = (
         await db["positions_roundtrips"]
         .find({"user_id": user_id})
         .sort("open_time", -1)
-        .to_list(length=10000)
+        .to_list(length=50000)
     )
     buf = io.StringIO()
     writer = csv.writer(buf)
@@ -455,7 +468,7 @@ async def export_trades_csv(db: Any, *, user_id: ObjectId) -> str:
         writer.writerow(
             [
                 str(d["_id"]),
-                d["symbol"],
+                _sanitize_csv_cell(str(d["symbol"])),
                 d["asset_class"],
                 d["direction"],
                 d["status"],
@@ -476,9 +489,9 @@ async def export_trades_csv(db: Any, *, user_id: ObjectId) -> str:
                 decimal_to_str(d["r_multiple"]) if d.get("r_multiple") is not None else "",
                 d["currency"],
                 d["provenance"],
-                d.get("setup", ""),
-                tags_str,
-                d.get("notes", ""),
+                _sanitize_csv_cell(str(d.get("setup", ""))),
+                _sanitize_csv_cell(tags_str),
+                _sanitize_csv_cell(str(d.get("notes", ""))),
             ]
         )
     return buf.getvalue()
@@ -490,6 +503,7 @@ async def export_full_user_backup_json(db: Any, *, user_id: ObjectId) -> str:
         "broker_accounts",
         "strategies",
         "trade_plans",
+        "orders",
         "executions",
         "positions_roundtrips",
         "strategy_groups",
@@ -498,22 +512,35 @@ async def export_full_user_backup_json(db: Any, *, user_id: ObjectId) -> str:
         "tag_definitions",
         "media_assets",
         "cash_movements",
+        "import_batches",
+        "raw_broker_events",
+        "sync_jobs",
         "ai_reviews",
+        "period_summaries",
+        "user_ai_settings",
+        "fx_rates",
         "market_candles",
     )
+    secret_fields_by_collection: dict[str, tuple[str, ...]] = {
+        "broker_accounts": ("encrypted_api_key", "encrypted_private_key"),
+        "user_ai_settings": (
+            "encrypted_gemini_key",
+            "encrypted_groq_key",
+            "encrypted_openrouter_key",
+        ),
+    }
     payload: dict[str, Any] = {
-        "export_version": "1.1",
+        "export_version": "1.2",
         "exported_at_utc": datetime.now(UTC).isoformat(),
         "user_id": str(user_id),
     }
     for name in collections:
         rows = await db[name].find({"user_id": user_id}).to_list(length=50000)
-        if name == "broker_accounts":
-            for row in rows:
-                if row.get("encrypted_api_key"):
-                    row["encrypted_api_key"] = "***REDACTED***"
-                if row.get("encrypted_private_key"):
-                    row["encrypted_private_key"] = "***REDACTED***"
+        redacted_fields = secret_fields_by_collection.get(name, ())
+        for row in rows:
+            for sec_field in redacted_fields:
+                if row.get(sec_field):
+                    row[sec_field] = "***REDACTED***"
         payload[name] = _json_safe(rows)
 
     custom_instruments = await db["instruments"].find(

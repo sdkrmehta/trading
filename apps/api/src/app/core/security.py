@@ -9,7 +9,9 @@ from collections import defaultdict, deque
 
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
-from cryptography.fernet import Fernet, InvalidToken
+from cryptography.fernet import Fernet, InvalidToken, MultiFernet
+
+from app.core.config import parse_fernet_keys
 
 _PASSWORD_HASHER = PasswordHasher(
     time_cost=3,
@@ -64,10 +66,11 @@ def hash_ip(ip_address: str | None, secret: str) -> str | None:
 
 
 class SecretBox:
-    """Envelope encryption wrapper for broker credentials stored in MongoDB."""
+    """Envelope encryption wrapper for broker/AI secrets supporting MultiFernet key rotation."""
 
     def __init__(self, fernet_key: str) -> None:
-        self._fernet = Fernet(fernet_key.encode("utf-8"))
+        keys = parse_fernet_keys(fernet_key)
+        self._fernet = MultiFernet([Fernet(k.encode("utf-8")) for k in keys])
 
     def encrypt_secret(self, plaintext: str) -> str:
         return self._fernet.encrypt(plaintext.encode("utf-8")).decode("utf-8")
@@ -77,6 +80,12 @@ class SecretBox:
             return self._fernet.decrypt(ciphertext.encode("utf-8")).decode("utf-8")
         except InvalidToken as exc:
             raise ValueError("Unable to decrypt secret with configured key") from exc
+
+    def rotate_secret(self, ciphertext: str) -> str:
+        try:
+            return self._fernet.rotate(ciphertext.encode("utf-8")).decode("utf-8")
+        except InvalidToken as exc:
+            raise ValueError("Unable to rotate secret with configured key") from exc
 
     @staticmethod
     def mask_secret(plaintext: str, visible_suffix: int = 4) -> str:
@@ -99,6 +108,15 @@ class SlidingWindowRateLimiter:
         now = time.monotonic()
         cutoff = now - self._window_seconds
         async with self._lock:
+            if len(self._events) > 512:
+                stale_keys = [
+                    k
+                    for k, q in self._events.items()
+                    if not q or q[-1] <= cutoff
+                ]
+                for k in stale_keys:
+                    self._events.pop(k, None)
+
             bucket = self._events[key]
             while bucket and bucket[0] <= cutoff:
                 bucket.popleft()

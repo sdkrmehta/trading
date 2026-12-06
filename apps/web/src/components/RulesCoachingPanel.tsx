@@ -29,6 +29,9 @@ export function RulesCoachingPanel({ accounts }: { accounts: TradingAccount[] })
   const [maxTradesPerDay, setMaxTradesPerDay] = useState("4");
   const [maxConsecLosses, setMaxConsecLosses] = useState("2");
   const [maxRiskPerTrade, setMaxRiskPerTrade] = useState("100");
+  const [maxTotalDrawdown, setMaxTotalDrawdown] = useState("");
+  const [maxTrailingDrawdown, setMaxTrailingDrawdown] = useState("");
+  const [maxBestDayProfitSharePct, setMaxBestDayProfitSharePct] = useState("");
   const [weeklyTarget, setWeeklyTarget] = useState("500");
   const [reqStop, setReqStop] = useState(true);
   const [reqRisk, setReqRisk] = useState(true);
@@ -75,6 +78,9 @@ export function RulesCoachingPanel({ accounts }: { accounts: TradingAccount[] })
           ? Number(maxConsecLosses)
           : null,
         max_risk_per_trade: maxRiskPerTrade.trim() || null,
+        max_total_drawdown: maxTotalDrawdown.trim() || null,
+        max_trailing_drawdown: maxTrailingDrawdown.trim() || null,
+        max_best_day_profit_share_pct: maxBestDayProfitSharePct.trim() || null,
         weekly_pnl_target: weeklyTarget.trim() || null,
         require_stop_loss: reqStop,
         require_initial_risk: reqRisk,
@@ -309,6 +315,36 @@ export function RulesCoachingPanel({ accounts }: { accounts: TradingAccount[] })
               className="mt-1 w-full rounded border border-border bg-canvas px-2 py-1 font-mono"
             />
           </div>
+          <div>
+            <label className="block text-[11px] text-muted">Total Drawdown Cap ($)</label>
+            <input
+              type="text"
+              placeholder="Optional"
+              value={maxTotalDrawdown}
+              onChange={(e) => setMaxTotalDrawdown(e.target.value)}
+              className="mt-1 w-full rounded border border-border bg-canvas px-2 py-1 font-mono"
+            />
+          </div>
+          <div>
+            <label className="block text-[11px] text-muted">Trailing Drawdown Cap ($)</label>
+            <input
+              type="text"
+              placeholder="Optional"
+              value={maxTrailingDrawdown}
+              onChange={(e) => setMaxTrailingDrawdown(e.target.value)}
+              className="mt-1 w-full rounded border border-border bg-canvas px-2 py-1 font-mono"
+            />
+          </div>
+          <div>
+            <label className="block text-[11px] text-muted">Best-Day Profit Share (%)</label>
+            <input
+              type="text"
+              placeholder="e.g. 30"
+              value={maxBestDayProfitSharePct}
+              onChange={(e) => setMaxBestDayProfitSharePct(e.target.value)}
+              className="mt-1 w-full rounded border border-border bg-canvas px-2 py-1 font-mono"
+            />
+          </div>
 
           <div className="grid grid-cols-2 gap-2 pt-1 text-[11px]">
             <label className="flex items-center gap-1.5">
@@ -386,6 +422,13 @@ export function RulesCoachingPanel({ accounts }: { accounts: TradingAccount[] })
                         Loss cap: {r.max_daily_loss ?? "—"} &middot; Max trades:{" "}
                         {r.max_trades_per_day ?? "—"} &middot; Max risk/trade:{" "}
                         {r.max_risk_per_trade ?? "—"} &middot; Target: {r.weekly_pnl_target ?? "—"}
+                        {(r.max_total_drawdown || r.max_trailing_drawdown || r.max_best_day_profit_share_pct) && (
+                          <>
+                            {" "}&middot; Total DD: {r.max_total_drawdown ?? "—"} &middot; Trailing DD:{" "}
+                            {r.max_trailing_drawdown ?? "—"} &middot; Consistency:{" "}
+                            {r.max_best_day_profit_share_pct ? `${r.max_best_day_profit_share_pct}%` : "—"}
+                          </>
+                        )}
                       </div>
                     </div>
                     <div className="flex items-center gap-2">

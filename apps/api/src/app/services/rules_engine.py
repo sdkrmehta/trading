@@ -31,6 +31,9 @@ _RULE_LABELS: dict[str, str] = {
     "MISSING_DAILY_JOURNAL": "Missing pre-market or post-market daily journal",
     "PLAN_VIOLATED": "Marked plan adherence as violated",
     "MANUAL_RULE_VIOLATION": "Manual self-reported rule violation",
+    "MAX_TOTAL_DRAWDOWN": "Exceeded max total drawdown limit",
+    "MAX_TRAILING_DRAWDOWN": "Exceeded trailing peak-to-trough drawdown limit",
+    "CONSISTENCY_RULE": "Best trading day exceeded consistency profit share cap",
 }
 
 
@@ -296,11 +299,11 @@ def evaluate_rules_and_habits(
     checklist_trades_done = 0
 
     total_pnl = Decimal("0")
-    cur_clean_streak = 0
-    best_clean_streak = 0
-    green_days_no_breach = 0
+    peak_pnl = Decimal("0")
     active_names: set[str] = set()
     latest_weekly_target: Decimal | None = None
+    day_net_records: list[tuple[str, Decimal, Any]] = []
+    day_score_counts: dict[str, list[int]] = {}
 
     for day_str in all_dates:
         day_trades = sorted(
@@ -468,6 +471,63 @@ def evaluate_rules_and_habits(
                     )
 
         total_pnl += day_net
+        peak_pnl = max(peak_pnl, total_pnl)
+        if day_trades:
+            day_net_records.append((day_str, day_net, day_rule))
+
+        if day_trades and day_rule:
+            max_total_dd = (
+                to_decimal(day_rule["max_total_drawdown"])
+                if day_rule.get("max_total_drawdown") is not None
+                else None
+            )
+            if max_total_dd is not None:
+                day_checks += 1
+                total_dd = max(Decimal("0"), -total_pnl)
+                if total_dd <= max_total_dd:
+                    day_passed += 1
+                else:
+                    day_breaches.append(
+                        RuleBreachItem(
+                            rule_code="MAX_TOTAL_DRAWDOWN",
+                            severity="critical",
+                            scope="day",
+                            date_local=day_str,
+                            account_id=account_id,
+                            rule_set_name=rs_label,
+                            message=(
+                                f"Cumulative drawdown {decimal_to_str(total_dd)} exceeded max "
+                                f"limit {decimal_to_str(max_total_dd)}."
+                            ),
+                        )
+                    )
+
+            max_trail_dd = (
+                to_decimal(day_rule["max_trailing_drawdown"])
+                if day_rule.get("max_trailing_drawdown") is not None
+                else None
+            )
+            if max_trail_dd is not None:
+                day_checks += 1
+                trailing_dd = max(Decimal("0"), peak_pnl - total_pnl)
+                if trailing_dd <= max_trail_dd:
+                    day_passed += 1
+                else:
+                    day_breaches.append(
+                        RuleBreachItem(
+                            rule_code="MAX_TRAILING_DRAWDOWN",
+                            severity="critical",
+                            scope="day",
+                            date_local=day_str,
+                            account_id=account_id,
+                            rule_set_name=rs_label,
+                            message=(
+                                f"Trailing drawdown {decimal_to_str(trailing_dd)} exceeded max "
+                                f"limit {decimal_to_str(max_trail_dd)}."
+                            ),
+                        )
+                    )
+
         total_checks += day_checks
         total_passed += day_passed
         all_breaches.extend(day_breaches)
@@ -478,14 +538,7 @@ def evaluate_rules_and_habits(
             else (Decimal("0") if day_breaches else Decimal("100"))
         )
         crit_count = sum(1 for b in day_breaches if b.severity == "critical")
-
-        if day_trades:
-            if len(day_breaches) == 0:
-                green_days_no_breach += 1
-                cur_clean_streak += 1
-                best_clean_streak = max(best_clean_streak, cur_clean_streak)
-            else:
-                cur_clean_streak = 0
+        day_score_counts[day_str] = [day_checks, day_passed]
 
         day_evals.append(
             DayRuleEvaluation(
@@ -501,6 +554,62 @@ def evaluate_rules_and_habits(
                 has_daily_journal=len(day_journals) > 0,
             )
         )
+
+    if total_pnl > Decimal("0") and day_net_records:
+        for d_str, d_net, d_rule in day_net_records:
+            if not d_rule or d_rule.get("max_best_day_profit_share_pct") is None or d_net <= 0:
+                continue
+            cap_pct = to_decimal(d_rule["max_best_day_profit_share_pct"])
+            share_pct = _q2((d_net * Decimal("100")) / total_pnl)
+            total_checks += 1
+            counts = day_score_counts.get(d_str)
+            if counts is not None:
+                counts[0] += 1
+            if share_pct <= cap_pct:
+                total_passed += 1
+                if counts is not None:
+                    counts[1] += 1
+                    for ev in day_evals:
+                        if ev.date == d_str:
+                            ev.adherence_score_pct = _q2(
+                                (Decimal(counts[1]) / Decimal(counts[0])) * Decimal("100")
+                            )
+                            break
+            else:
+                breach = RuleBreachItem(
+                    rule_code="CONSISTENCY_RULE",
+                    severity="warning",
+                    scope="day",
+                    date_local=d_str,
+                    account_id=account_id,
+                    rule_set_name=str(d_rule["name"]),
+                    message=(
+                        f"Best day share {decimal_to_str(share_pct)}% exceeded consistency cap "
+                        f"{decimal_to_str(cap_pct)}%."
+                    ),
+                )
+                all_breaches.append(breach)
+                for ev in day_evals:
+                    if ev.date == d_str:
+                        ev.breaches.append(breach)
+                        ev.breach_count += 1
+                        if counts is not None and counts[0] > 0:
+                            ev.adherence_score_pct = _q2(
+                                (Decimal(counts[1]) / Decimal(counts[0])) * Decimal("100")
+                            )
+                        break
+
+    green_days_no_breach = 0
+    cur_clean_streak = 0
+    best_clean_streak = 0
+    for ev in day_evals:
+        if ev.trade_count > 0:
+            if len(ev.breaches) == 0:
+                green_days_no_breach += 1
+                cur_clean_streak += 1
+                best_clean_streak = max(best_clean_streak, cur_clean_streak)
+            else:
+                cur_clean_streak = 0
 
     trading_days = sum(1 for d in day_evals if d.trade_count > 0)
     overall_score = (

@@ -195,9 +195,13 @@ async def generate_performance_report(
             ".val{font-family:monospace;font-size:16px;font-weight:700;margin-top:4px;}",
             "table{width:100%;border-collapse:collapse;font-size:12px;margin-top:10px;}",
             "th,td{border-bottom:1px solid #e2e8f0;text-align:left;padding:6px 8px;}",
-            "@media print{button{display:none;}}",
+            "@media print{.print-hint{display:none;}}",
             "</style></head><body>",
-            '<button onclick="window.print()">Print / Save as PDF</button>',
+            (
+                '<p class="print-hint" style="font-size:12px;color:#475569;margin-bottom:12px;">'
+                "<strong>Print / Save as PDF:</strong> Use Ctrl+P / Cmd+P or download the direct "
+                "PDF export.</p>"
+            ),
             f"<h1>Trading Journal Performance Report ({html.escape(ccy_label)})</h1>",
             (
                 f'<div class="meta">Generated {html.escape(generated_at)} &middot; '

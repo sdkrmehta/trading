@@ -6,8 +6,10 @@ import { Calendar as CalendarIcon, Download, Plus } from "lucide-react";
 import { AppShell } from "@/components/AppShell";
 import { LogTradeModal } from "@/components/LogTradeModal";
 import {
+  ApiError,
   EXPORT_BACKUP_JSON_URL,
   EXPORT_TRADES_CSV_URL,
+  bulkUpdateTrades,
   createStrategyGroup,
   deleteStrategyGroup,
   getCalendarMonth,
@@ -69,6 +71,7 @@ function JournalContent({ user }: { user: UserProfile }) {
   const [postMarketDone, setPostMarketDone] = useState(false);
   const [journalList, setJournalList] = useState<JournalEntry[]>([]);
   const [journalSavedMsg, setJournalSavedMsg] = useState<string | null>(null);
+  const [journalError, setJournalError] = useState<string | null>(null);
   const [selectedCalDay, setSelectedCalDay] = useState<string | null>(null);
 
   // Multi-leg strategy grouping
@@ -78,6 +81,13 @@ function JournalContent({ user }: { user: UserProfile }) {
   const [groupType, setGroupType] = useState<StrategyGroupType>("vertical_spread");
   const [groupBusy, setGroupBusy] = useState(false);
   const [groupMsg, setGroupMsg] = useState<string | null>(null);
+  const [groupError, setGroupError] = useState<string | null>(null);
+  const [bulkStrategyId, setBulkStrategyId] = useState<string>("");
+  const [bulkSetup, setBulkSetup] = useState("");
+  const [bulkTagValue, setBulkTagValue] = useState("");
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [bulkMsg, setBulkMsg] = useState<string | null>(null);
+  const [bulkError, setBulkError] = useState<string | null>(null);
 
   const loadBase = useCallback(async () => {
     const [accts, insts, strats, groups] = await Promise.all([
@@ -155,6 +165,7 @@ function JournalContent({ user }: { user: UserProfile }) {
     if (selectedTradeIds.length < 2 || !groupName.trim()) return;
     setGroupBusy(true);
     setGroupMsg(null);
+    setGroupError(null);
     try {
       const created = await createStrategyGroup({
         name: groupName.trim(),
@@ -163,8 +174,12 @@ function JournalContent({ user }: { user: UserProfile }) {
       });
       setGroupName("");
       setSelectedTradeIds([]);
-      setGroupMsg(`Created strategy group "${created.name}" (${created.leg_count} legs).`);
+      setGroupMsg(
+        `Created strategy group "${created.name}" (${created.trade_ids.length} legs).`
+      );
       await Promise.all([loadBase(), loadTradesList()]);
+    } catch (err) {
+      setGroupError(err instanceof ApiError ? err.message : "Failed to create strategy group");
     } finally {
       setGroupBusy(false);
     }
@@ -173,12 +188,45 @@ function JournalContent({ user }: { user: UserProfile }) {
   const handleDeleteGroup = async (groupId: string) => {
     setGroupBusy(true);
     setGroupMsg(null);
+    setGroupError(null);
     try {
       await deleteStrategyGroup(groupId);
       setGroupMsg("Removed multi-leg strategy group.");
       await Promise.all([loadBase(), loadTradesList()]);
+    } catch (err) {
+      setGroupError(err instanceof ApiError ? err.message : "Failed to remove strategy group");
     } finally {
       setGroupBusy(false);
+    }
+  };
+
+  const handleBulkUpdate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (selectedTradeIds.length === 0) return;
+    setBulkBusy(true);
+    setBulkMsg(null);
+    setBulkError(null);
+    try {
+      const payload: {
+        trade_ids: string[];
+        strategy_id?: string | null;
+        setup?: string | null;
+        add_tags?: { tag_type: "setup" | "custom"; value: string; source: "user" }[];
+      } = { trade_ids: selectedTradeIds };
+      if (bulkStrategyId) payload.strategy_id = bulkStrategyId;
+      if (bulkSetup.trim()) payload.setup = bulkSetup.trim();
+      if (bulkTagValue.trim()) {
+        payload.add_tags = [{ tag_type: "custom", value: bulkTagValue.trim(), source: "user" }];
+      }
+      const res = await bulkUpdateTrades(payload);
+      setBulkMsg(`Updated ${res.updated_count} trade(s).`);
+      setBulkSetup("");
+      setBulkTagValue("");
+      await loadTradesList();
+    } catch (err) {
+      setBulkError(err instanceof ApiError ? err.message : "Bulk update failed");
+    } finally {
+      setBulkBusy(false);
     }
   };
 
@@ -201,26 +249,31 @@ function JournalContent({ user }: { user: UserProfile }) {
   const handleSaveJournal = async (e: React.FormEvent) => {
     e.preventDefault();
     setJournalSavedMsg(null);
-    await upsertJournalEntry({
-      date: journalDate,
-      session: journalSession,
-      preparation,
-      watchlist_notes: watchlistNotes,
-      market_conditions: marketConditions,
-      emotional_state: emotionalState,
-      fatigue_level: Number(fatigueLevel) || null,
-      daily_review: dailyReview,
-      lessons,
-      tomorrows_focus: tomorrowsFocus,
-      pre_market_checklist_done: preMarketDone,
-      post_market_review_done: postMarketDone,
-      rule_violations: violationsRaw
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean),
-    });
-    setJournalSavedMsg("Session journal saved.");
-    await loadJournal();
+    setJournalError(null);
+    try {
+      await upsertJournalEntry({
+        date: journalDate,
+        session: journalSession,
+        preparation,
+        watchlist_notes: watchlistNotes,
+        market_conditions: marketConditions,
+        emotional_state: emotionalState,
+        fatigue_level: Number(fatigueLevel) || null,
+        daily_review: dailyReview,
+        lessons,
+        tomorrows_focus: tomorrowsFocus,
+        pre_market_checklist_done: preMarketDone,
+        post_market_review_done: postMarketDone,
+        rule_violations: violationsRaw
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean),
+      });
+      setJournalSavedMsg("Session journal saved.");
+      await loadJournal();
+    } catch (err) {
+      setJournalError(err instanceof ApiError ? err.message : "Failed to save session journal");
+    }
   };
 
   const shiftMonth = (delta: number) => {
@@ -362,6 +415,7 @@ function JournalContent({ user }: { user: UserProfile }) {
                 <option value="straddle">Straddle</option>
                 <option value="strangle">Strangle</option>
                 <option value="calendar">Calendar</option>
+                <option value="basket">Basket</option>
                 <option value="custom">Custom</option>
               </select>
               <button
@@ -372,7 +426,65 @@ function JournalContent({ user }: { user: UserProfile }) {
                 Group Selected Legs
               </button>
               {groupMsg && <span className="text-gain">{groupMsg}</span>}
+              {groupError && (
+                <span role="alert" className="text-loss">
+                  {groupError}
+                </span>
+              )}
             </form>
+            {selectedTradeIds.length > 0 && (
+              <form
+                onSubmit={(e) => void handleBulkUpdate(e)}
+                className="flex flex-wrap items-center gap-2 border-t border-border pt-2"
+              >
+                <span className="font-mono text-[11px] text-muted">
+                  Bulk Edit ({selectedTradeIds.length} selected):
+                </span>
+                <select
+                  aria-label="Bulk strategy"
+                  value={bulkStrategyId}
+                  onChange={(e) => setBulkStrategyId(e.target.value)}
+                  className="rounded border border-border bg-canvas px-2 py-1 text-xs text-ink"
+                >
+                  <option value="">Keep Strategy</option>
+                  {strategies.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name} (v{s.version})
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="text"
+                  placeholder="Bulk setup (optional)"
+                  value={bulkSetup}
+                  onChange={(e) => setBulkSetup(e.target.value)}
+                  className="rounded border border-border bg-canvas px-2 py-1 text-xs text-ink"
+                />
+                <input
+                  type="text"
+                  placeholder="Add custom tag (optional)"
+                  value={bulkTagValue}
+                  onChange={(e) => setBulkTagValue(e.target.value)}
+                  className="rounded border border-border bg-canvas px-2 py-1 text-xs text-ink"
+                />
+                <button
+                  type="submit"
+                  disabled={
+                    bulkBusy ||
+                    (!bulkStrategyId && !bulkSetup.trim() && !bulkTagValue.trim())
+                  }
+                  className="rounded border border-accent/50 bg-accent/15 px-3 py-1 text-xs font-medium text-accent hover:bg-accent/25 disabled:opacity-40"
+                >
+                  {bulkBusy ? "Updating..." : "Apply Bulk Edit"}
+                </button>
+                {bulkMsg && <span className="text-gain">{bulkMsg}</span>}
+                {bulkError && (
+                  <span role="alert" className="text-loss">
+                    {bulkError}
+                  </span>
+                )}
+              </form>
+            )}
             {strategyGroups.length > 0 && (
               <div className="flex flex-wrap gap-2 pt-1">
                 {strategyGroups.map((g) => (
@@ -382,7 +494,8 @@ function JournalContent({ user }: { user: UserProfile }) {
                   >
                     <span className="font-semibold text-ink">{g.name}</span>
                     <span className="text-muted">
-                      ({g.group_type}) &middot; {g.leg_count} legs &middot; Net {g.net_pnl}
+                      ({g.group_type}) &middot; {g.trade_ids.length} legs &middot; Net{" "}
+                      {g.combined_net_pnl} {g.currency}
                     </span>
                     <button
                       type="button"
@@ -647,6 +760,11 @@ function JournalContent({ user }: { user: UserProfile }) {
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border pb-3">
               <h2 className="text-sm font-semibold">Daily &amp; Session Journal</h2>
               {journalSavedMsg && <span className="text-xs text-gain">{journalSavedMsg}</span>}
+              {journalError && (
+                <span role="alert" className="text-xs text-loss">
+                  {journalError}
+                </span>
+              )}
             </div>
 
             <div className="grid gap-3 sm:grid-cols-3">

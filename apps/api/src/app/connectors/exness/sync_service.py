@@ -26,15 +26,14 @@ from app.models.exness import (
     ExnessSyncHealthResponse,
     SyncJobPublic,
 )
-from app.models.trade import PostTradeReview, PsychologyReport
 from app.services.account_service import DomainError, get_user_account
 from app.services.audit_service import record_audit_event
 from app.services.import_parser import parse_datetime_cell
 from app.services.import_service import _load_symbol_lookup
-from app.services.ledger_engine import (
-    CALCULATION_VERSION,
-    compute_r_multiple,
-    reconstruct_roundtrips,
+from app.services.trade_service import (
+    build_reconstructed_roundtrip_doc,
+    reconstruct_for_instrument,
+    refresh_strategy_groups_for_trades,
 )
 
 _CASH_DEAL_TYPES = {
@@ -488,11 +487,13 @@ async def _reconstruct_broker_roundtrips(
         if not broker_execs:
             return 0
 
-    reconstructed = reconstruct_roundtrips(
-        broker_execs,
-        contract_size=to_decimal(instrument["contract_size"]),
-        accounting_mode=account["accounting_mode"],
-        cost_basis_method=account["cost_basis_method"],
+    contract_size = to_decimal(instrument["contract_size"])
+    reconstructed, q_rate = await reconstruct_for_instrument(
+        db,
+        user_id=user_id,
+        account=account,
+        instrument=instrument,
+        executions=broker_execs,
     )
 
     existing_broker_rts = await db["positions_roundtrips"].find(
@@ -516,6 +517,7 @@ async def _reconstruct_broker_roundtrips(
 
     now = datetime.now(UTC)
     created_count = 0
+    touched_ids: list[ObjectId] = []
     for rt in reconstructed:
         match_key = (
             f"pk:{rt.position_key}"
@@ -523,78 +525,23 @@ async def _reconstruct_broker_roundtrips(
             else f"nt:{rt.direction}:{rt.open_time.isoformat()}"
         )
         prev = preserved_by_key.get(match_key)
-        prev_risk = (
-            to_decimal(prev["initial_planned_risk"])
-            if prev and prev.get("initial_planned_risk") is not None
-            else None
+        rt_doc = build_reconstructed_roundtrip_doc(
+            user_id=user_id,
+            account=account,
+            instrument=instrument,
+            contract_size=contract_size,
+            rt=rt,
+            provenance="broker",
+            prev=prev,
+            now=now,
+            quote_to_account_rate=q_rate,
         )
-        r_mult = compute_r_multiple(
-            net_pnl=rt.net_pnl,
-            initial_planned_risk=prev_risk,
-            status=rt.status,
-        )
-        rt_doc: dict[str, Any] = {
-            "_id": prev["_id"] if prev else ObjectId(),
-            "user_id": user_id,
-            "account_id": acct_oid,
-            "instrument_id": inst_oid,
-            "symbol": instrument["canonical_symbol"],
-            "asset_class": instrument["asset_class"],
-            "accounting_mode": account["accounting_mode"],
-            "cost_basis_method": account["cost_basis_method"],
-            "direction": rt.direction,
-            "status": rt.status,
-            "open_time": rt.open_time,
-            "close_time": rt.close_time,
-            "hold_duration_seconds": rt.hold_duration_seconds,
-            "total_entry_qty": to_decimal128(rt.total_entry_qty),
-            "total_exit_qty": to_decimal128(rt.total_exit_qty),
-            "remaining_qty": to_decimal128(rt.remaining_qty),
-            "avg_entry_price": to_decimal128(rt.avg_entry_price),
-            "avg_exit_price": (
-                to_decimal128(rt.avg_exit_price) if rt.avg_exit_price is not None else None
-            ),
-            "planned_stop": prev.get("planned_stop") if prev else None,
-            "planned_target": prev.get("planned_target") if prev else None,
-            "initial_planned_risk": prev.get("initial_planned_risk") if prev else None,
-            "gross_pnl": to_decimal128(rt.gross_pnl),
-            "commission": to_decimal128(rt.commission),
-            "swap_financing": to_decimal128(rt.swap_financing),
-            "other_fees": to_decimal128(rt.other_fees),
-            "taxes": to_decimal128(rt.taxes),
-            "net_pnl": to_decimal128(rt.net_pnl),
-            "broker_reported_pnl": (
-                to_decimal128(rt.broker_reported_pnl)
-                if rt.broker_reported_pnl is not None
-                else None
-            ),
-            "r_multiple": to_decimal128(r_mult) if r_mult is not None else None,
-            "is_breakeven": rt.is_breakeven,
-            "currency": account["account_currency"],
-            "provenance": "broker",
-            "has_user_overrides": bool(prev.get("has_user_overrides", False)) if prev else False,
-            "execution_ids": [ObjectId(eid) for eid in rt.execution_ids],
-            "position_key": rt.position_key,
-            "calculation_version": CALCULATION_VERSION,
-            "trade_plan_id": prev.get("trade_plan_id") if prev else None,
-            "strategy_id": prev.get("strategy_id") if prev else None,
-            "strategy_version": prev.get("strategy_version") if prev else None,
-            "setup": prev.get("setup", "") if prev else "",
-            "timeframe": prev.get("timeframe", "") if prev else "",
-            "notes": prev.get("notes", "") if prev else "",
-            "tags": prev.get("tags", []) if prev else [],
-            "checklist_responses": prev.get("checklist_responses", []) if prev else [],
-            "psychology": prev.get("psychology") if prev else PsychologyReport().model_dump(),
-            "post_trade_review": (
-                prev.get("post_trade_review") if prev else PostTradeReview().model_dump()
-            ),
-            "in_trade_comments": prev.get("in_trade_comments", []) if prev else [],
-            "screenshot_count": int(prev.get("screenshot_count", 0)) if prev else 0,
-            "created_at": prev["created_at"] if prev else now,
-            "updated_at": now,
-        }
         await db["positions_roundtrips"].insert_one(rt_doc)
+        touched_ids.append(rt_doc["_id"])
         created_count += 1
+    await refresh_strategy_groups_for_trades(
+        db, user_id=user_id, trade_ids=touched_ids, now=now
+    )
     return created_count
 
 
@@ -614,17 +561,20 @@ async def sync_exness_account(
         raise DomainError("Account has no external_account_id configured", status_code=400)
 
     now = datetime.now(UTC)
-    lock_until = acct.get("sync_lock_until")
-    if lock_until is not None:
-        if lock_until.tzinfo is None:
-            lock_until = lock_until.replace(tzinfo=UTC)
-        if lock_until > now:
-            raise DomainError("A sync job is already running for this account", status_code=409)
-
-    await db["broker_accounts"].update_one(
-        {"_id": acct["_id"], "user_id": user_id},
+    locked_acct = await db["broker_accounts"].find_one_and_update(
+        {
+            "_id": acct["_id"],
+            "user_id": user_id,
+            "$or": [
+                {"sync_lock_until": None},
+                {"sync_lock_until": {"$lte": now}},
+            ],
+        },
         {"$set": {"sync_lock_until": now + timedelta(minutes=5)}},
+        return_document=True,
     )
+    if locked_acct is None:
+        raise DomainError("A sync job is already running for this account", status_code=409)
 
     job_oid = ObjectId()
     job_doc: dict[str, Any] = {

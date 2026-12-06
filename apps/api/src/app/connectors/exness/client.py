@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
@@ -68,15 +69,44 @@ def _format_exness_datetime(dt: datetime) -> str:
     return utc_dt.isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
-def _normalize_base_url(url: str) -> str:
+_ALLOWED_EXNESS_HOST_SUFFIXES = ("exness.com", "exness-api.com")
+
+
+def validate_exness_base_url(url: str) -> str:
+    """Enforce strict HTTPS Exness domain allowlist to mitigate SSRF."""
     cleaned = url.strip().rstrip("/")
     parsed = urlsplit(cleaned)
-    if parsed.scheme not in ("https", "http") or not parsed.hostname:
-        raise ExnessApiError(
-            "Invalid Exness access point URL; expected https://<host>",
-            status_code=400,
+    host = (parsed.hostname or "").lower()
+    if (
+        parsed.scheme != "https"
+        or not host
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError("access_point_url must be a clean https:// Exness host URL")
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        raise ValueError("access_point_url must use a valid Exness domain name, not an IP address")
+    if not any(
+        host == suffix or host.endswith(f".{suffix}")
+        for suffix in _ALLOWED_EXNESS_HOST_SUFFIXES
+    ):
+        raise ValueError(
+            "access_point_url host must belong to exness-api.com or exness.com"
         )
-    return f"{parsed.scheme}://{parsed.netloc}"
+    return f"https://{parsed.netloc}"
+
+
+def _normalize_base_url(url: str) -> str:
+    try:
+        return validate_exness_base_url(url)
+    except ValueError as exc:
+        raise ExnessApiError(str(exc), status_code=400) from exc
 
 
 def _is_direct_access_point_host(url: str) -> bool:

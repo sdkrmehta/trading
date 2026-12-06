@@ -25,6 +25,11 @@ class TradingRuleSetCreateRequest(BaseModel):
     max_trades_per_day: int | None = Field(default=None, ge=1, le=200)
     max_consecutive_losses_per_day: int | None = Field(default=None, ge=1, le=50)
     max_risk_per_trade: DecimalStr | None = Field(default=None, gt=Decimal("0"))
+    max_total_drawdown: DecimalStr | None = Field(default=None, gt=Decimal("0"))
+    max_trailing_drawdown: DecimalStr | None = Field(default=None, gt=Decimal("0"))
+    max_best_day_profit_share_pct: DecimalStr | None = Field(
+        default=None, gt=Decimal("0"), le=Decimal("100")
+    )
 
     require_stop_loss: bool = False
     require_initial_risk: bool = False
@@ -49,6 +54,11 @@ class TradingRuleSetUpdateRequest(BaseModel):
     max_trades_per_day: int | None = Field(default=None, ge=1, le=200)
     max_consecutive_losses_per_day: int | None = Field(default=None, ge=1, le=50)
     max_risk_per_trade: DecimalStr | None = Field(default=None, gt=Decimal("0"))
+    max_total_drawdown: DecimalStr | None = Field(default=None, gt=Decimal("0"))
+    max_trailing_drawdown: DecimalStr | None = Field(default=None, gt=Decimal("0"))
+    max_best_day_profit_share_pct: DecimalStr | None = Field(
+        default=None, gt=Decimal("0"), le=Decimal("100")
+    )
     require_stop_loss: bool | None = None
     require_initial_risk: bool | None = None
     require_playbook: bool | None = None
@@ -73,6 +83,9 @@ class TradingRuleSetPublic(BaseModel):
     max_trades_per_day: int | None = None
     max_consecutive_losses_per_day: int | None = None
     max_risk_per_trade: DecimalStr | None = None
+    max_total_drawdown: DecimalStr | None = None
+    max_trailing_drawdown: DecimalStr | None = None
+    max_best_day_profit_share_pct: DecimalStr | None = None
     require_stop_loss: bool
     require_initial_risk: bool
     require_playbook: bool

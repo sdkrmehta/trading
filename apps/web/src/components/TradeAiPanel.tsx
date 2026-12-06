@@ -7,9 +7,11 @@ import {
   applyExtraction,
   extractScreenshot,
   reviewTradeWithAi,
+  submitAiReviewFeedback,
 } from "@/lib/api";
 import type {
   AiReview,
+  AiReviewFeedbackRating,
   MediaAsset,
   ScreenshotExtractionData,
   TradeReviewReport,
@@ -124,6 +126,21 @@ export function TradeAiPanel({
       await onRefresh();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "AI review failed");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleFeedback = async (reviewId: string, rating: AiReviewFeedbackRating) => {
+    setBusy(true);
+    setError(null);
+    setStatusMsg(null);
+    try {
+      await submitAiReviewFeedback(reviewId, { rating });
+      setStatusMsg(`Saved feedback rating: ${rating}.`);
+      await onRefresh();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Failed to save AI review feedback");
     } finally {
       setBusy(false);
     }
@@ -361,6 +378,36 @@ export function TradeAiPanel({
               ))}
             </div>
           </div>
+          {latestTradeReview && (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-2 text-[11px]">
+              <span className="text-muted">
+                Review feedback:{" "}
+                <strong className="text-ink">
+                  {latestTradeReview.feedback?.rating ?? "not rated"}
+                </strong>
+              </span>
+              <div className="flex items-center gap-1.5">
+                {(["useful", "uncertain", "wrong"] as const).map((rating) => {
+                  const active = latestTradeReview.feedback?.rating === rating;
+                  return (
+                    <button
+                      key={rating}
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleFeedback(latestTradeReview.id, rating)}
+                      className={`rounded border px-2 py-0.5 capitalize transition ${
+                        active
+                          ? "border-accent bg-accent/15 font-medium text-accent"
+                          : "border-border bg-surface text-muted hover:text-ink"
+                      } disabled:opacity-50`}
+                    >
+                      {rating}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
       ) : (
         <p className="text-xs text-muted">

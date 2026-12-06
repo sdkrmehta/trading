@@ -18,9 +18,11 @@ async def get_fx_rates(
     principal: AuthenticatedPrincipal = Depends(get_current_principal),
     db: Any = Depends(get_db),
 ) -> list[FxRatePublic]:
-    _ = principal
     return await list_fx_rates(
-        db, base_currency=base_currency, quote_currency=quote_currency
+        db,
+        user_id=principal.user_id,
+        base_currency=base_currency,
+        quote_currency=quote_currency,
     )
 
 
@@ -30,8 +32,7 @@ async def post_fx_rate(
     principal: AuthenticatedPrincipal = Depends(get_current_principal),
     db: Any = Depends(get_db),
 ) -> FxRatePublic:
-    _ = principal
-    return await upsert_fx_rate(db, payload=payload)
+    return await upsert_fx_rate(db, payload=payload, user_id=principal.user_id)
 
 
 @router.post("/sync", response_model=FxSyncResponse)
@@ -43,4 +44,10 @@ async def post_sync_fx_rates(
 ) -> FxSyncResponse:
     base = base_currency or str(principal.user_doc.get("base_currency", "USD"))
     transport = getattr(request.app.state, "fx_transport", None)
-    return await sync_frankfurter_rates(db, base_currency=base, transport=transport)
+    scope_user_id = None if principal.user_doc.get("role") == "owner" else principal.user_id
+    return await sync_frankfurter_rates(
+        db,
+        base_currency=base,
+        user_id=scope_user_id,
+        transport=transport,
+    )

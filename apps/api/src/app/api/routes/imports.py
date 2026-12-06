@@ -7,11 +7,13 @@ from fastapi import APIRouter, Depends, File, Form, Request, UploadFile, status
 
 from app.api.deps import (
     AuthenticatedPrincipal,
+    enforce_heavy_rate_limit,
     get_app_settings,
     get_client_ip_hash,
     get_current_principal,
     get_db,
     get_request_id,
+    read_upload_bytes_limited,
 )
 from app.core.config import Settings
 from app.models.imports import (
@@ -22,6 +24,7 @@ from app.models.imports import (
     StatementExpectedTotals,
 )
 from app.services.account_service import DomainError
+from app.services.import_parser import MAX_IMPORT_BYTES
 from app.services.import_service import (
     commit_import,
     list_import_batches,
@@ -69,10 +72,14 @@ async def post_import_preview(
     sheet_name: str | None = Form(default=None),
     mapping_json: str | None = Form(default=None),
     expected_totals_json: str | None = Form(default=None),
-    principal: AuthenticatedPrincipal = Depends(get_current_principal),
+    principal: AuthenticatedPrincipal = Depends(enforce_heavy_rate_limit("import_preview")),
     db: Any = Depends(get_db),
 ) -> ImportPreviewResponse:
-    raw_bytes = await file.read()
+    raw_bytes = await read_upload_bytes_limited(
+        file,
+        max_bytes=MAX_IMPORT_BYTES,
+        error_message="Import file exceeds 15 MB limit",
+    )
     return await preview_import(
         db,
         user_id=principal.user_id,
@@ -99,11 +106,15 @@ async def post_import_commit(
     sheet_name: str | None = Form(default=None),
     mapping_json: str | None = Form(default=None),
     expected_totals_json: str | None = Form(default=None),
-    principal: AuthenticatedPrincipal = Depends(get_current_principal),
+    principal: AuthenticatedPrincipal = Depends(enforce_heavy_rate_limit("import_commit")),
     settings: Settings = Depends(get_app_settings),
     db: Any = Depends(get_db),
 ) -> ImportBatchPublic:
-    raw_bytes = await file.read()
+    raw_bytes = await read_upload_bytes_limited(
+        file,
+        max_bytes=MAX_IMPORT_BYTES,
+        error_message="Import file exceeds 15 MB limit",
+    )
     return await commit_import(
         db,
         user_id=principal.user_id,

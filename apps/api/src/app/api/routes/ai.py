@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, Query, Request
 
 from app.api.deps import (
     AuthenticatedPrincipal,
+    enforce_heavy_rate_limit,
     get_app_settings,
     get_client_ip_hash,
     get_current_principal,
@@ -15,6 +16,7 @@ from app.api.deps import (
 from app.core.config import Settings
 from app.models.ai import (
     AiConnectionTestResponse,
+    AiReviewFeedbackRequest,
     AiReviewPublic,
     AiSettingsPublic,
     AiSettingsUpdateRequest,
@@ -36,6 +38,7 @@ from app.services.ai_service import (
     extract_screenshot,
     get_ai_settings_public,
     list_ai_reviews,
+    submit_ai_review_feedback,
     summarize_period,
     test_ai_provider_connection,
     update_ai_settings,
@@ -96,7 +99,7 @@ async def get_ai_usage(
 async def post_test_ai_connection(
     provider: ProviderName | None = Query(default=None),
     model: str | None = Query(default=None),
-    principal: AuthenticatedPrincipal = Depends(get_current_principal),
+    principal: AuthenticatedPrincipal = Depends(enforce_heavy_rate_limit("ai_test")),
     settings: Settings = Depends(get_app_settings),
     db: Any = Depends(get_db),
     gateway: AIProviderProtocol = Depends(get_ai_gateway),
@@ -128,11 +131,30 @@ async def get_reviews(
     )
 
 
+@router.post("/reviews/{review_id}/feedback", response_model=AiReviewPublic)
+async def post_review_feedback(
+    review_id: str,
+    payload: AiReviewFeedbackRequest,
+    request: Request,
+    principal: AuthenticatedPrincipal = Depends(get_current_principal),
+    settings: Settings = Depends(get_app_settings),
+    db: Any = Depends(get_db),
+) -> AiReviewPublic:
+    return await submit_ai_review_feedback(
+        db,
+        user_id=principal.user_id,
+        review_id=review_id,
+        payload=payload,
+        request_id=get_request_id(request),
+        ip_hash=get_client_ip_hash(request, settings),
+    )
+
+
 @router.post("/screenshots/extract", response_model=AiReviewPublic)
 async def post_extract_screenshot(
     payload: ExtractScreenshotRequest,
     request: Request,
-    principal: AuthenticatedPrincipal = Depends(get_current_principal),
+    principal: AuthenticatedPrincipal = Depends(enforce_heavy_rate_limit("ai_extract")),
     settings: Settings = Depends(get_app_settings),
     db: Any = Depends(get_db),
     storage: ObjectStorageProtocol = Depends(get_object_storage),
@@ -173,7 +195,7 @@ async def post_analyze_trade(
     trade_id: str,
     payload: AnalyzeTradeRequest,
     request: Request,
-    principal: AuthenticatedPrincipal = Depends(get_current_principal),
+    principal: AuthenticatedPrincipal = Depends(enforce_heavy_rate_limit("ai_review")),
     settings: Settings = Depends(get_app_settings),
     db: Any = Depends(get_db),
     storage: ObjectStorageProtocol = Depends(get_object_storage),
@@ -197,7 +219,7 @@ async def post_analyze_trade(
 async def post_summarize_period(
     payload: SummarizePeriodRequest,
     request: Request,
-    principal: AuthenticatedPrincipal = Depends(get_current_principal),
+    principal: AuthenticatedPrincipal = Depends(enforce_heavy_rate_limit("ai_summary")),
     settings: Settings = Depends(get_app_settings),
     db: Any = Depends(get_db),
     gateway: AIProviderProtocol = Depends(get_ai_gateway),
@@ -218,7 +240,7 @@ async def post_summarize_period(
 async def post_journal_qa(
     payload: JournalQaRequest,
     request: Request,
-    principal: AuthenticatedPrincipal = Depends(get_current_principal),
+    principal: AuthenticatedPrincipal = Depends(enforce_heavy_rate_limit("ai_qa")),
     settings: Settings = Depends(get_app_settings),
     db: Any = Depends(get_db),
     gateway: AIProviderProtocol = Depends(get_ai_gateway),

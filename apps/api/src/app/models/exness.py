@@ -5,6 +5,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from app.connectors.exness.client import validate_exness_base_url
+
 
 class ExnessConnectRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -25,10 +27,7 @@ class ExnessConnectRequest(BaseModel):
     @field_validator("access_point_url")
     @classmethod
     def validate_url(cls, value: str) -> str:
-        cleaned = value.strip().rstrip("/")
-        if not (cleaned.startswith("https://") or cleaned.startswith("http://localhost")):
-            raise ValueError("access_point_url must use https://")
-        return cleaned
+        return validate_exness_base_url(value)
 
 
 class ExnessAccountStatusPublic(BaseModel):

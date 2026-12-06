@@ -27,11 +27,28 @@ def process_screenshot_image(raw_bytes: bytes) -> tuple[bytes, bytes, str, int, 
     if len(raw_bytes) > MAX_UPLOAD_BYTES:
         raise DomainError("Screenshot exceeds 10 MB limit", status_code=413)
 
-    # First verify integrity without decoding full pixels yet.
+    # First verify header/dimensions and integrity before decoding full pixel buffers.
     try:
         with Image.open(io.BytesIO(raw_bytes)) as probe:
             img_format = (probe.format or "").upper()
+            width, height = probe.size
+            if (
+                width <= 0
+                or height <= 0
+                or width > MAX_DIMENSION_PX
+                or height > MAX_DIMENSION_PX
+                or (width * height) > (MAX_DIMENSION_PX * MAX_DIMENSION_PX)
+            ):
+                raise DomainError(
+                    f"Image dimensions must be within {MAX_DIMENSION_PX}x{MAX_DIMENSION_PX} pixels",
+                    status_code=422,
+                )
             probe.verify()
+    except Image.DecompressionBombError as exc:
+        raise DomainError(
+            "Image pixel dimensions exceed safe processing limits.",
+            status_code=413,
+        ) from exc
     except (UnidentifiedImageError, OSError, ValueError) as exc:
         raise DomainError(
             "Invalid or unsupported image file. Allowed formats: PNG, JPEG, WebP.",
@@ -45,37 +62,48 @@ def process_screenshot_image(raw_bytes: bytes) -> tuple[bytes, bytes, str, int, 
         )
 
     # Re-open, normalize orientation, validate dimensions, and re-encode cleanly to strip EXIF.
-    with Image.open(io.BytesIO(raw_bytes)) as img:
-        normalized = ImageOps.exif_transpose(img)
-        width, height = normalized.size
-        if width <= 0 or height <= 0 or width > MAX_DIMENSION_PX or height > MAX_DIMENSION_PX:
-            raise DomainError(
-                f"Image dimensions must be within {MAX_DIMENSION_PX}x{MAX_DIMENSION_PX} pixels",
-                status_code=422,
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            normalized = ImageOps.exif_transpose(img)
+            width, height = normalized.size
+            if width <= 0 or height <= 0 or width > MAX_DIMENSION_PX or height > MAX_DIMENSION_PX:
+                raise DomainError(
+                    (
+                        f"Image dimensions must be within "
+                        f"{MAX_DIMENSION_PX}x{MAX_DIMENSION_PX} pixels"
+                    ),
+                    status_code=422,
+                )
+
+            out_mode = (
+                "RGBA"
+                if normalized.mode in ("RGBA", "LA", "P") and img_format != "JPEG"
+                else "RGB"
             )
+            clean_img = normalized.convert(out_mode)
 
-        out_mode = (
-            "RGBA"
-            if normalized.mode in ("RGBA", "LA", "P") and img_format != "JPEG"
-            else "RGB"
-        )
-        clean_img = normalized.convert(out_mode)
+            original_buf = io.BytesIO()
+            if img_format == "PNG":
+                clean_img.save(original_buf, format="PNG", optimize=True)
+                mime_type = "image/png"
+            elif img_format == "WEBP":
+                clean_img.save(original_buf, format="WEBP", quality=92, method=4)
+                mime_type = "image/webp"
+            else:
+                clean_img.save(original_buf, format="JPEG", quality=92, optimize=True)
+                mime_type = "image/jpeg"
 
-        original_buf = io.BytesIO()
-        if img_format == "PNG":
-            clean_img.save(original_buf, format="PNG", optimize=True)
-            mime_type = "image/png"
-        elif img_format == "WEBP":
-            clean_img.save(original_buf, format="WEBP", quality=92, method=4)
-            mime_type = "image/webp"
-        else:
-            clean_img.save(original_buf, format="JPEG", quality=92, optimize=True)
-            mime_type = "image/jpeg"
-
-        thumb_img = clean_img.copy()
-        thumb_img.thumbnail((THUMBNAIL_MAX_WIDTH, THUMBNAIL_MAX_WIDTH), Image.Resampling.LANCZOS)
-        thumb_buf = io.BytesIO()
-        thumb_img.save(thumb_buf, format="WEBP", quality=82, method=4)
+            thumb_img = clean_img.copy()
+            thumb_img.thumbnail(
+                (THUMBNAIL_MAX_WIDTH, THUMBNAIL_MAX_WIDTH), Image.Resampling.LANCZOS
+            )
+            thumb_buf = io.BytesIO()
+            thumb_img.save(thumb_buf, format="WEBP", quality=82, method=4)
+    except Image.DecompressionBombError as exc:
+        raise DomainError(
+            "Image pixel dimensions exceed safe processing limits.",
+            status_code=413,
+        ) from exc
 
     stripped_bytes = original_buf.getvalue()
     thumb_bytes = thumb_buf.getvalue()

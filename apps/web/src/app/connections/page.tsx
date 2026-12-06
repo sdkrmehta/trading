@@ -144,7 +144,7 @@ function ConnectionsContent() {
           Accounts, Instruments &amp; Connections
         </h1>
         <p className="mt-1 text-xs text-muted">
-          Manage manual/paper accounts, cash flows, and instrument specs. CSV imports arrive in Phase 1B; Exness read-only API sync arrives in Phase 2.
+          Manage manual/paper accounts, cash flows, instrument specs, CSV/MT5 imports, and read-only Exness API sync.
         </p>
       </div>
 

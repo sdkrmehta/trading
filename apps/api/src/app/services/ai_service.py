@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any, Literal
@@ -16,6 +19,8 @@ from app.core.decimal_utils import decimal_to_str, to_decimal, to_decimal128
 from app.core.security import SecretBox
 from app.models.ai import (
     AiConnectionTestResponse,
+    AiReviewFeedback,
+    AiReviewFeedbackRequest,
     AiReviewPublic,
     AiSettingsPublic,
     AiSettingsUpdateRequest,
@@ -73,6 +78,9 @@ _STAGE_PRIORITY = {
     "post_trade": 4,
 }
 _WEEKDAY_FULL = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+_AI_BUDGET_LOCK = asyncio.Lock()
+_INFLIGHT_AI_RESERVATIONS: dict[str, Decimal] = {}
+_ESTIMATED_CALL_RESERVE_USD = Decimal("0.005")
 
 
 def _json_safe(value: Any) -> Any:
@@ -122,6 +130,11 @@ def _review_doc_to_public(doc: dict[str, Any], *, cached: bool = False) -> AiRev
             else to_decimal(usage.get("estimated_cost_usd", "0")),
         ),
         error_message=doc.get("error_message"),
+        feedback=(
+            AiReviewFeedback.model_validate(doc["feedback"])
+            if doc.get("feedback") is not None
+            else None
+        ),
         created_at=doc["created_at"],
     )
 
@@ -172,6 +185,7 @@ async def _compute_usage_summary(
     docs = await db["ai_reviews"].find({"user_id": user_id, "status": "succeeded"}).to_list(
         length=50000
     )
+    usage_events = await db["ai_usage_events"].find({"user_id": user_id}).to_list(length=50000)
     daily_spend = Decimal("0")
     monthly_spend = Decimal("0")
     total_in = 0
@@ -179,7 +193,7 @@ async def _compute_usage_summary(
     total_tok = 0
     cached_hits = 0
 
-    for doc in docs:
+    for doc in [*docs, *usage_events]:
         usage = doc.get("token_usage") or {}
         cost = to_decimal(usage.get("estimated_cost_usd", "0"))
         created = doc["created_at"]
@@ -262,16 +276,17 @@ async def _enforce_spend_caps(
     user_id: ObjectId,
     daily_cap: Decimal,
     monthly_cap: Decimal,
+    extra_inflight: Decimal = Decimal("0"),
 ) -> AiUsageSummaryPublic:
     usage = await _compute_usage_summary(
         db, user_id=user_id, daily_cap=daily_cap, monthly_cap=monthly_cap
     )
-    if daily_cap == Decimal("0") or usage.daily_spend_usd >= daily_cap:
+    if daily_cap == Decimal("0") or (usage.daily_spend_usd + extra_inflight) >= daily_cap:
         raise DomainError(
             f"Daily AI spend cap (${decimal_to_str(daily_cap)}) reached. Increase cap in Settings.",
             status_code=429,
         )
-    if monthly_cap == Decimal("0") or usage.monthly_spend_usd >= monthly_cap:
+    if monthly_cap == Decimal("0") or (usage.monthly_spend_usd + extra_inflight) >= monthly_cap:
         raise DomainError(
             (
                 f"Monthly AI spend cap (${decimal_to_str(monthly_cap)}) reached. "
@@ -280,6 +295,43 @@ async def _enforce_spend_caps(
             status_code=429,
         )
     return usage
+
+
+@asynccontextmanager
+async def _ai_spend_guard(
+    db: Any,
+    *,
+    user_id: ObjectId,
+    daily_cap: Decimal,
+    monthly_cap: Decimal,
+) -> AsyncIterator[None]:
+    """Atomically verify spend caps and hold an in-flight reservation across an LLM call."""
+    uid = str(user_id)
+    reserved = Decimal("0")
+    async with _AI_BUDGET_LOCK:
+        inflight = _INFLIGHT_AI_RESERVATIONS.get(uid, Decimal("0"))
+        usage = await _enforce_spend_caps(
+            db,
+            user_id=user_id,
+            daily_cap=daily_cap,
+            monthly_cap=monthly_cap,
+            extra_inflight=inflight,
+        )
+        headroom = min(
+            daily_cap - (usage.daily_spend_usd + inflight),
+            monthly_cap - (usage.monthly_spend_usd + inflight),
+        )
+        reserved = min(_ESTIMATED_CALL_RESERVE_USD, max(Decimal("0.0001"), headroom))
+        _INFLIGHT_AI_RESERVATIONS[uid] = inflight + reserved
+    try:
+        yield
+    finally:
+        async with _AI_BUDGET_LOCK:
+            remaining = _INFLIGHT_AI_RESERVATIONS.get(uid, Decimal("0")) - reserved
+            if remaining <= Decimal("0"):
+                _INFLIGHT_AI_RESERVATIONS.pop(uid, None)
+            else:
+                _INFLIGHT_AI_RESERVATIONS[uid] = remaining
 
 
 async def get_ai_settings_public(
@@ -413,7 +465,7 @@ async def test_ai_provider_connection(
         status: str
         note: str
 
-    provider, model, api_key, _dcap, _mcap, _doc = await _load_effective_ai_config(
+    provider, model, api_key, daily_cap, monthly_cap, _doc = await _load_effective_ai_config(
         db,
         settings,
         user_id=user_id,
@@ -421,16 +473,39 @@ async def test_ai_provider_connection(
         model_override=model_override,
     )
     started = time.monotonic()
-    res = await gateway.generate_json(
-        provider=provider,
-        model=model,
-        api_key=api_key,
-        base_url=_get_provider_base_url(settings, provider),
-        system_instruction="Respond with JSON status='ok' and a short readiness confirmation note.",
-        user_prompt="Verify structured JSON readiness.",
-        schema_model=_PingSchema,
-        timeout_seconds=settings.ai_request_timeout_seconds,
-    )
+    async with _ai_spend_guard(
+        db,
+        user_id=user_id,
+        daily_cap=daily_cap,
+        monthly_cap=monthly_cap,
+    ):
+        res = await gateway.generate_json(
+            provider=provider,
+            model=model,
+            api_key=api_key,
+            base_url=_get_provider_base_url(settings, provider),
+            system_instruction=(
+                "Respond with JSON status='ok' and a short readiness confirmation note."
+            ),
+            user_prompt="Verify structured JSON readiness.",
+            schema_model=_PingSchema,
+            timeout_seconds=settings.ai_request_timeout_seconds,
+        )
+        await db["ai_usage_events"].insert_one(
+            {
+                "user_id": user_id,
+                "provider": provider,
+                "model": res.model_used,
+                "event_type": "connection_test",
+                "token_usage": {
+                    "input_tokens": res.token_usage.input_tokens,
+                    "output_tokens": res.token_usage.output_tokens,
+                    "total_tokens": res.token_usage.total_tokens,
+                    "estimated_cost_usd": to_decimal128(res.token_usage.estimated_cost_usd),
+                },
+                "created_at": datetime.now(UTC),
+            }
+        )
     latency_ms = max(1, int((time.monotonic() - started) * 1000))
     return AiConnectionTestResponse(
         ok=True,
@@ -627,54 +702,59 @@ async def extract_screenshot(
         if cached is not None:
             return cached
 
-    await _enforce_spend_caps(db, user_id=user_id, daily_cap=daily_cap, monthly_cap=monthly_cap)
-
-    raw_bytes = await storage.get_bytes(media_doc["object_key"])
-    vision_bytes, vision_mime = prepare_vision_derivative(raw_bytes)
-
-    system_instruction = (
-        "You are an objective trading chart screenshot analyst. Extract candidate symbol, "
-        "direction (long or short), timeframe, chart timestamps, and candidate entry/stop-loss/"
-        "take-profit/exit price levels visible on the image. Compare chart timestamps against "
-        "user_display_timezone and account_timezone and set timezone_warning when ambiguous "
-        "or mismatched. Cross-check extracted levels against verified_trade_facts without "
-        "modifying broker numbers. Mark extracted fields needs_confirmation=true."
-    )
-    user_prompt = (
-        "Analyze the attached trading chart screenshot and produce ScreenshotExtractionData JSON.\n"
-        f"CONTEXT_JSON: {json.dumps(redacted_ctx, separators=(',', ':'))}"
-    )
-
-    res = await gateway.generate_json(
-        provider=provider,
-        model=model,
-        api_key=api_key,
-        base_url=_get_provider_base_url(settings, provider),
-        system_instruction=system_instruction,
-        user_prompt=user_prompt,
-        schema_model=ScreenshotExtractionData,
-        images=[GatewayImagePart(data=vision_bytes, mime_type=vision_mime)],
-        timeout_seconds=settings.ai_request_timeout_seconds,
-    )
-
-    output = dict(res.data)
-    output["media_id"] = str(media_oid)
-    output["schema_version"] = "1.0.0"
-
-    saved = await _persist_review(
+    async with _ai_spend_guard(
         db,
         user_id=user_id,
-        review_type="screenshot_extract",
-        schema_version="1.0.0",
-        provider=provider,
-        model=res.model_used,
-        trade_ids=trade_oids,
-        media_ids=[media_oid],
-        input_hash=input_hash,
-        redactions_applied=redactions,
-        output_json=output,
-        token_usage=res.token_usage,
-    )
+        daily_cap=daily_cap,
+        monthly_cap=monthly_cap,
+    ):
+        raw_bytes = await storage.get_bytes(media_doc["object_key"])
+        vision_bytes, vision_mime = prepare_vision_derivative(raw_bytes)
+
+        system_instruction = (
+            "You are an objective trading chart screenshot analyst. Extract candidate symbol, "
+            "direction (long or short), timeframe, chart timestamps, and candidate entry/stop-loss/"
+            "take-profit/exit price levels visible on the image. Compare chart timestamps against "
+            "user_display_timezone and account_timezone and set timezone_warning when ambiguous "
+            "or mismatched. Cross-check extracted levels against verified_trade_facts without "
+            "modifying broker numbers. Mark extracted fields needs_confirmation=true."
+        )
+        user_prompt = (
+            "Analyze the attached trading chart screenshot and produce "
+            "ScreenshotExtractionData JSON.\n"
+            f"CONTEXT_JSON: {json.dumps(redacted_ctx, separators=(',', ':'))}"
+        )
+
+        res = await gateway.generate_json(
+            provider=provider,
+            model=model,
+            api_key=api_key,
+            base_url=_get_provider_base_url(settings, provider),
+            system_instruction=system_instruction,
+            user_prompt=user_prompt,
+            schema_model=ScreenshotExtractionData,
+            images=[GatewayImagePart(data=vision_bytes, mime_type=vision_mime)],
+            timeout_seconds=settings.ai_request_timeout_seconds,
+        )
+
+        output = dict(res.data)
+        output["media_id"] = str(media_oid)
+        output["schema_version"] = "1.0.0"
+
+        saved = await _persist_review(
+            db,
+            user_id=user_id,
+            review_type="screenshot_extract",
+            schema_version="1.0.0",
+            provider=provider,
+            model=res.model_used,
+            trade_ids=trade_oids,
+            media_ids=[media_oid],
+            input_hash=input_hash,
+            redactions_applied=redactions,
+            output_json=output,
+            token_usage=res.token_usage,
+        )
     await record_audit_event(
         db,
         user_id=user_id,
@@ -979,7 +1059,7 @@ async def analyze_trade(
                 "version": strategy_doc.get("version"),
                 "entry_rules": strategy_doc.get("entry_rules", []),
                 "exit_rules": strategy_doc.get("exit_rules", []),
-                "risk_rules": strategy_doc.get("risk_rules", []),
+                "invalidation_rules": strategy_doc.get("invalidation_rules", []),
                 "checklist_items": strategy_doc.get("checklist_items", []),
             }
             if strategy_doc
@@ -1037,71 +1117,75 @@ async def analyze_trade(
         if cached is not None:
             return cached
 
-    await _enforce_spend_caps(db, user_id=user_id, daily_cap=daily_cap, monthly_cap=monthly_cap)
-
-    vision_images: list[GatewayImagePart] = []
-    for m in media_docs:
-        raw_bytes = await storage.get_bytes(m["object_key"])
-        v_bytes, v_mime = prepare_vision_derivative(raw_bytes)
-        vision_images.append(GatewayImagePart(data=v_bytes, mime_type=v_mime))
-
-    system_instruction = (
-        "You are an objective, evidence-grounded trading coach. Analyze this trade using "
-        "verified execution numbers, checklist rules, psychology notes, and screenshots. "
-        "Cite exact trade, execution, screenshot, strategy, and plan IDs in `evidence`. "
-        "Never overwrite broker P&L or invent price levels. Explicitly note missing stops, "
-        "missing R, timezone mismatches, or absent screenshots in `uncertainty`."
-    )
-    user_prompt = (
-        "Generate a structured TradeReviewReport JSON analyzing execution quality, "
-        "rule adherence, psychology, and chart evidence.\n"
-        f"TRADE_CONTEXT_JSON: {json.dumps(redacted_ctx, separators=(',', ':'))}"
-    )
-
-    res = await gateway.generate_json(
-        provider=provider,
-        model=model,
-        api_key=api_key,
-        base_url=_get_provider_base_url(settings, provider),
-        system_instruction=system_instruction,
-        user_prompt=user_prompt,
-        schema_model=TradeReviewReport,
-        images=vision_images,
-        timeout_seconds=settings.ai_request_timeout_seconds,
-    )
-
-    valid_ids = {
-        trade_pub.id,
-        *(ex.id for ex in executions_pub),
-        *(str(m["_id"]) for m in media_docs),
-        *((trade_pub.strategy_id,) if trade_pub.strategy_id else ()),
-        *((trade_pub.trade_plan_id,) if trade_pub.trade_plan_id else ()),
-    }
-    net_summary = f"{decimal_to_str(trade_pub.net_pnl)} {trade_pub.currency}"
-    output = _sanitize_evidence_refs(
-        res.data,
-        valid_ids=valid_ids,
-        default_ref=EvidenceRef(
-            ref_type="trade",
-            ref_id=trade_pub.id,
-            label=f"{trade_pub.symbol} {trade_pub.direction} ({net_summary})",
-        ),
-    )
-
-    saved = await _persist_review(
+    async with _ai_spend_guard(
         db,
         user_id=user_id,
-        review_type="trade_review",
-        schema_version="1.0.0",
-        provider=provider,
-        model=res.model_used,
-        trade_ids=[trade_oid],
-        media_ids=media_oids,
-        input_hash=input_hash,
-        redactions_applied=sorted(set(redactions)),
-        output_json=output,
-        token_usage=res.token_usage,
-    )
+        daily_cap=daily_cap,
+        monthly_cap=monthly_cap,
+    ):
+        vision_images: list[GatewayImagePart] = []
+        for m in media_docs:
+            raw_bytes = await storage.get_bytes(m["object_key"])
+            v_bytes, v_mime = prepare_vision_derivative(raw_bytes)
+            vision_images.append(GatewayImagePart(data=v_bytes, mime_type=v_mime))
+
+        system_instruction = (
+            "You are an objective, evidence-grounded trading coach. Analyze this trade using "
+            "verified execution numbers, checklist rules, psychology notes, and screenshots. "
+            "Cite exact trade, execution, screenshot, strategy, and plan IDs in `evidence`. "
+            "Never overwrite broker P&L or invent price levels. Explicitly note missing stops, "
+            "missing R, timezone mismatches, or absent screenshots in `uncertainty`."
+        )
+        user_prompt = (
+            "Generate a structured TradeReviewReport JSON analyzing execution quality, "
+            "rule adherence, psychology, and chart evidence.\n"
+            f"TRADE_CONTEXT_JSON: {json.dumps(redacted_ctx, separators=(',', ':'))}"
+        )
+
+        res = await gateway.generate_json(
+            provider=provider,
+            model=model,
+            api_key=api_key,
+            base_url=_get_provider_base_url(settings, provider),
+            system_instruction=system_instruction,
+            user_prompt=user_prompt,
+            schema_model=TradeReviewReport,
+            images=vision_images,
+            timeout_seconds=settings.ai_request_timeout_seconds,
+        )
+
+        valid_ids = {
+            trade_pub.id,
+            *(ex.id for ex in executions_pub),
+            *(str(m["_id"]) for m in media_docs),
+            *((trade_pub.strategy_id,) if trade_pub.strategy_id else ()),
+            *((trade_pub.trade_plan_id,) if trade_pub.trade_plan_id else ()),
+        }
+        net_summary = f"{decimal_to_str(trade_pub.net_pnl)} {trade_pub.currency}"
+        output = _sanitize_evidence_refs(
+            res.data,
+            valid_ids=valid_ids,
+            default_ref=EvidenceRef(
+                ref_type="trade",
+                ref_id=trade_pub.id,
+                label=f"{trade_pub.symbol} {trade_pub.direction} ({net_summary})",
+            ),
+        )
+
+        saved = await _persist_review(
+            db,
+            user_id=user_id,
+            review_type="trade_review",
+            schema_version="1.0.0",
+            provider=provider,
+            model=res.model_used,
+            trade_ids=[trade_oid],
+            media_ids=media_oids,
+            input_hash=input_hash,
+            redactions_applied=sorted(set(redactions)),
+            output_json=output,
+            token_usage=res.token_usage,
+        )
     await record_audit_event(
         db,
         user_id=user_id,
@@ -1211,75 +1295,82 @@ async def summarize_period(
         if cached is not None:
             return cached
 
-    await _enforce_spend_caps(db, user_id=user_id, daily_cap=daily_cap, monthly_cap=monthly_cap)
-
-    system_instruction = (
-        "You summarize trading performance across a period using ONLY verified deterministic "
-        "Python aggregates provided in CONTEXT_JSON. Never perform your own arithmetic or invent "
-        "trades. Preserve all sample_warnings and cite exact trade IDs or slice keys in evidence."
-    )
-    user_prompt = (
-        "Produce SessionSummaryReport JSON from these verified period aggregates:\n"
-        f"CONTEXT_JSON: {json.dumps(redacted_ctx, separators=(',', ':'))}"
-    )
-
-    res = await gateway.generate_json(
-        provider=provider,
-        model=model,
-        api_key=api_key,
-        base_url=_get_provider_base_url(settings, provider),
-        system_instruction=system_instruction,
-        user_prompt=user_prompt,
-        schema_model=SessionSummaryReport,
-        timeout_seconds=settings.ai_request_timeout_seconds,
-    )
-
-    valid_ids = {str(tid) for tid in trade_oids}
-    output = _sanitize_evidence_refs(res.data, valid_ids=valid_ids)
-    output["period_label"] = payload.period_label
-    existing_warnings = list(output.get("sample_warnings") or [])
-    for w in deterministic_warnings:
-        if w not in existing_warnings:
-            existing_warnings.append(w)
-    output["sample_warnings"] = existing_warnings
-
-    if payload.date_from is not None:
-        now = datetime.now(UTC)
-        p_start = (
-            payload.date_from.replace(tzinfo=UTC)
-            if payload.date_from.tzinfo is None
-            else payload.date_from
-        )
-        existing_ps = await db["period_summaries"].find_one(
-            {"user_id": user_id, "period_type": "custom", "period_start": p_start}
-        )
-        ps_doc = {
-            "user_id": user_id,
-            "period_type": "custom",
-            "period_start": p_start,
-            "period_label": payload.period_label,
-            "kpis": kpis.model_dump(mode="json"),
-            "updated_at": now,
-        }
-        if existing_ps is None:
-            await db["period_summaries"].insert_one({**ps_doc, "created_at": now})
-        else:
-            await db["period_summaries"].update_one({"_id": existing_ps["_id"]}, {"$set": ps_doc})
-
-    saved = await _persist_review(
+    async with _ai_spend_guard(
         db,
         user_id=user_id,
-        review_type="session_summary",
-        schema_version="1.0.0",
-        provider=provider,
-        model=res.model_used,
-        trade_ids=trade_oids,
-        media_ids=[],
-        input_hash=input_hash,
-        redactions_applied=redactions,
-        output_json=output,
-        token_usage=res.token_usage,
-    )
+        daily_cap=daily_cap,
+        monthly_cap=monthly_cap,
+    ):
+        system_instruction = (
+            "You summarize trading performance across a period using ONLY verified deterministic "
+            "Python aggregates provided in CONTEXT_JSON. Never perform your own arithmetic or "
+            "invent trades. Preserve all sample_warnings and cite exact trade IDs or slice keys "
+            "in evidence."
+        )
+        user_prompt = (
+            "Produce SessionSummaryReport JSON from these verified period aggregates:\n"
+            f"CONTEXT_JSON: {json.dumps(redacted_ctx, separators=(',', ':'))}"
+        )
+
+        res = await gateway.generate_json(
+            provider=provider,
+            model=model,
+            api_key=api_key,
+            base_url=_get_provider_base_url(settings, provider),
+            system_instruction=system_instruction,
+            user_prompt=user_prompt,
+            schema_model=SessionSummaryReport,
+            timeout_seconds=settings.ai_request_timeout_seconds,
+        )
+
+        valid_ids = {str(tid) for tid in trade_oids}
+        output = _sanitize_evidence_refs(res.data, valid_ids=valid_ids)
+        output["period_label"] = payload.period_label
+        existing_warnings = list(output.get("sample_warnings") or [])
+        for w in deterministic_warnings:
+            if w not in existing_warnings:
+                existing_warnings.append(w)
+        output["sample_warnings"] = existing_warnings
+
+        if payload.date_from is not None:
+            now = datetime.now(UTC)
+            p_start = (
+                payload.date_from.replace(tzinfo=UTC)
+                if payload.date_from.tzinfo is None
+                else payload.date_from
+            )
+            existing_ps = await db["period_summaries"].find_one(
+                {"user_id": user_id, "period_type": "custom", "period_start": p_start}
+            )
+            ps_doc = {
+                "user_id": user_id,
+                "period_type": "custom",
+                "period_start": p_start,
+                "period_label": payload.period_label,
+                "kpis": kpis.model_dump(mode="json"),
+                "updated_at": now,
+            }
+            if existing_ps is None:
+                await db["period_summaries"].insert_one({**ps_doc, "created_at": now})
+            else:
+                await db["period_summaries"].update_one(
+                    {"_id": existing_ps["_id"]}, {"$set": ps_doc}
+                )
+
+        saved = await _persist_review(
+            db,
+            user_id=user_id,
+            review_type="session_summary",
+            schema_version="1.0.0",
+            provider=provider,
+            model=res.model_used,
+            trade_ids=trade_oids,
+            media_ids=[],
+            input_hash=input_hash,
+            redactions_applied=redactions,
+            output_json=output,
+            token_usage=res.token_usage,
+        )
     await record_audit_event(
         db,
         user_id=user_id,
@@ -1414,7 +1505,6 @@ async def answer_journal_question(
         provider_override=payload.provider,
         model_override=payload.model,
     )
-    await _enforce_spend_caps(db, user_id=user_id, daily_cap=daily_cap, monthly_cap=monthly_cap)
 
     # Load all closed trades in optional date/account window for deterministic Stage-2 filtering.
     ctx = await _load_analytics_context(
@@ -1424,10 +1514,28 @@ async def answer_journal_question(
         date_from=payload.date_from,
         date_to=payload.date_to,
     )
+    currencies_present = {
+        str(t.get("currency", "")).upper()
+        for t in ctx["closed_trades"]
+        if t.get("currency")
+    }
+    qa_reporting_currency: str | None = None
+    if len(currencies_present) > 1:
+        user_doc = await db["users"].find_one({"_id": user_id})
+        qa_reporting_currency = str((user_doc or {}).get("base_currency") or "USD").upper()
+        ctx = await _load_analytics_context(
+            db,
+            user_id=user_id,
+            account_id=payload.account_id,
+            date_from=payload.date_from,
+            date_to=payload.date_to,
+            reporting_currency=qa_reporting_currency,
+        )
+
     open_query: dict[str, Any] = {"user_id": user_id, "status": "open"}
     if payload.account_id:
         open_query["account_id"] = parse_oid(payload.account_id, "account_id")
-    open_trade_docs = await db["positions_roundtrips"].find(open_query).to_list(length=100)
+    open_trade_docs = await db["positions_roundtrips"].find(open_query).to_list(length=5000)
 
     known_symbols = sorted(
         {str(t["symbol"]) for t in [*ctx["closed_trades"], *open_trade_docs] if t.get("symbol")}
@@ -1435,168 +1543,200 @@ async def answer_journal_question(
     known_strategies = sorted(set(ctx["strategy_names"].values()))
     question_wrapped, q_red = wrap_untrusted_text("USER_QUESTION", payload.question)
 
-    # Stage 1: Question -> Strict JSON QueryPlan (NO DB query syntax generated)
-    stage1_ctx = {
-        "question": question_wrapped,
-        "known_symbols": known_symbols,
-        "known_strategies": known_strategies,
-    }
-    stage1_res = await gateway.generate_json(
-        provider=provider,
-        model=model,
-        api_key=api_key,
-        base_url=_get_provider_base_url(settings, provider),
-        system_instruction=(
-            "Convert the trader question into a structured JournalQaQueryPlan filter JSON. "
-            "Set fields to null unless explicitly requested in the question. "
-            "When a question uses common names like gold, silver, oil, bitcoin, or nasdaq, "
-            "map symbol to the matching item in known_symbols (e.g. gold -> XAUUSD or XAUUSDm)."
-        ),
-        user_prompt=f"STAGE1_INPUT_JSON: {json.dumps(stage1_ctx, separators=(',', ':'))}",
-        schema_model=JournalQaQueryPlan,
-        timeout_seconds=settings.ai_request_timeout_seconds,
-    )
-    query_plan = JournalQaQueryPlan.model_validate(stage1_res.data)
-
-    # Stage 2: Deterministic Python filtering & aggregation via Phase 3 analytics engine
-    subset = _filter_trades_by_plan(
-        closed_trades=ctx["closed_trades"],
-        plan=query_plan,
-        strategy_names=ctx["strategy_names"],
-        display_timezone=user_timezone,
-    )
-    open_subset = _filter_trades_by_plan(
-        closed_trades=open_trade_docs,
-        plan=query_plan,
-        strategy_names=ctx["strategy_names"],
-        display_timezone=user_timezone,
-    )
-    kpis, _curve, assumptions = compute_equity_and_kpis(
-        closed_trades=subset,
-        starting_balance=ctx["starting_balance"],
-        cash_movements=ctx["cash_movements"],
-        planned_entries_by_plan_id=ctx["planned_entries"],
-        open_trades_count=len(open_subset) if query_plan.symbol else ctx["open_trades_count"],
-        display_timezone=user_timezone,
-    )
-    strat_analytics = build_strategy_analytics(
-        closed_trades=subset,
-        strategy_names_by_id=ctx["strategy_names"],
-        assumptions=assumptions,
-    )
-    time_analytics = build_time_analytics(
-        closed_trades=subset,
-        display_timezone=user_timezone,
-        assumptions=assumptions,
-    )
-    risk_analytics = build_risk_execution_analytics(
-        closed_trades=subset,
-        account_names_by_id=ctx["account_names"],
-        kpis=kpis,
-        assumptions=assumptions,
-    )
-
-    recent_closed = sorted(subset, key=_trade_open_utc, reverse=True)
-    recent_open = sorted(open_subset, key=_trade_open_utc, reverse=True)
-    supporting_trade_ids = [str(t["_id"]) for t in recent_closed[:30]]
-    supporting_open_ids = [str(t["_id"]) for t in recent_open[:10]]
-    all_valid_ids = set(supporting_trade_ids) | set(supporting_open_ids)
-
-    deterministic_warnings = list(assumptions.sample_warnings)
-    if assumptions.multi_currency_warning:
-        deterministic_warnings.insert(0, assumptions.multi_currency_warning)
-    if len(subset) == 0 and len(open_subset) == 0:
-        deterministic_warnings.append("Zero matching trades found for these filters.")
-    elif len(subset) == 0 and len(open_subset) > 0:
-        deterministic_warnings.append(
-            f"Zero closed trades matched; {len(open_subset)} matching open trade(s) found."
-        )
-
-    stage2_verified = {
-        "question": question_wrapped,
-        "query_filters_used": {
-            **query_plan.model_dump(mode="json"),
+    qa_input_hash = _compute_input_hash(
+        {
+            "review_type": "qa_answer",
+            "provider": provider,
+            "model": model,
+            "question": question_wrapped,
             "account_id": payload.account_id,
             "date_from": payload.date_from.isoformat() if payload.date_from else None,
             "date_to": payload.date_to.isoformat() if payload.date_to else None,
-        },
-        "sample_size": len(subset),
-        "open_sample_size": len(open_subset),
-        "sample_warnings": deterministic_warnings,
-        "kpis": kpis.model_dump(mode="json"),
-        "breakdowns": {
-            "by_weekday": [s.model_dump(mode="json") for s in time_analytics.by_weekday],
-            "by_session": [s.model_dump(mode="json") for s in time_analytics.by_session],
-            "by_strategy": [s.model_dump(mode="json") for s in strat_analytics.by_strategy[:8]],
-            "by_execution_grade": [
-                s.model_dump(mode="json") for s in risk_analytics.by_execution_grade
-            ],
-            "by_plan_adherence": [
-                s.model_dump(mode="json") for s in risk_analytics.by_plan_adherence
-            ],
-        },
-        "matched_trades": [_compact_qa_trade_row(t) for t in recent_closed[:20]],
-        "open_matched_trades": [_compact_qa_trade_row(t) for t in recent_open[:10]],
-        "supporting_trade_ids": supporting_trade_ids,
-    }
-    redacted_s2, redactions = redact_context_payload(stage2_verified)
-    if q_red:
-        redactions.append("redacted_question_sensitive_text")
-
-    # Stage 3: Grounded Synthesis citing verified Stage-2 aggregates & matched trade details.
-    # Reuse stage1_res.model_used so Stage 3 avoids re-hitting a congested primary model.
-    stage3_res = await gateway.generate_json(
-        provider=provider,
-        model=stage1_res.model_used,
-        api_key=api_key,
-        base_url=_get_provider_base_url(settings, provider),
-        system_instruction=(
-            "You answer trading journal questions strictly from Stage-2 deterministic metrics "
-            "and verified matched_trades/open_matched_trades in VERIFIED_DATA_JSON. "
-            "Never calculate numbers yourself or invent trades. For entry/exit price or trade "
-            "questions, cite exact values from matched_trades/open_matched_trades and their "
-            "trade_id in evidence. Always mention sample_size and preserve sample_warnings cleanly."
-        ),
-        user_prompt=f"VERIFIED_DATA_JSON: {json.dumps(redacted_s2, separators=(',', ':'))}",
-        schema_model=JournalQaResponseReport,
-        timeout_seconds=settings.ai_request_timeout_seconds,
+            "timezone": user_timezone,
+            "reporting_currency": qa_reporting_currency,
+            "trade_signatures": sorted(
+                f"{t['_id']}:{t.get('updated_at') or t.get('close_time') or t.get('open_time')}"
+                for t in [*ctx["closed_trades"], *open_trade_docs]
+            ),
+            "known_strategies": known_strategies,
+        }
     )
+    if not payload.force_refresh:
+        cached = await _find_cached_review(db, user_id=user_id, input_hash=qa_input_hash)
+        if cached is not None:
+            return cached
 
-    output = _sanitize_evidence_refs(stage3_res.data, valid_ids=all_valid_ids)
-    output["question"] = payload.question
-    output["query_filters_used"] = stage2_verified["query_filters_used"]
-    output["sample_size"] = len(subset)
-    out_warnings = list(output.get("sample_warnings") or [])
-    for w in deterministic_warnings:
-        if w not in out_warnings:
-            out_warnings.append(w)
-    output["sample_warnings"] = out_warnings
-
-    combined_usage = TokenUsageMetrics(
-        input_tokens=stage1_res.token_usage.input_tokens + stage3_res.token_usage.input_tokens,
-        output_tokens=stage1_res.token_usage.output_tokens + stage3_res.token_usage.output_tokens,
-        total_tokens=stage1_res.token_usage.total_tokens + stage3_res.token_usage.total_tokens,
-        estimated_cost_usd=(
-            stage1_res.token_usage.estimated_cost_usd + stage3_res.token_usage.estimated_cost_usd
-        ),
-    )
-    input_hash = _compute_input_hash(
-        {"review_type": "qa_answer", "question": payload.question, "stage2": redacted_s2}
-    )
-    saved = await _persist_review(
+    async with _ai_spend_guard(
         db,
         user_id=user_id,
-        review_type="qa_answer",
-        schema_version="1.0.0",
-        provider=provider,
-        model=stage3_res.model_used,
-        trade_ids=[ObjectId(tid) for tid in supporting_trade_ids],
-        media_ids=[],
-        input_hash=input_hash,
-        redactions_applied=sorted(set(redactions)),
-        output_json=output,
-        token_usage=combined_usage,
-    )
+        daily_cap=daily_cap,
+        monthly_cap=monthly_cap,
+    ):
+        # Stage 1: Question -> Strict JSON QueryPlan (NO DB query syntax generated)
+        stage1_ctx = {
+            "question": question_wrapped,
+            "known_symbols": known_symbols,
+            "known_strategies": known_strategies,
+        }
+        stage1_res = await gateway.generate_json(
+            provider=provider,
+            model=model,
+            api_key=api_key,
+            base_url=_get_provider_base_url(settings, provider),
+            system_instruction=(
+                "Convert the trader question into a structured JournalQaQueryPlan filter JSON. "
+                "Set fields to null unless explicitly requested in the question. "
+                "When a question uses common names like gold, silver, oil, bitcoin, or nasdaq, "
+                "map symbol to the matching item in known_symbols (e.g. gold -> XAUUSD or XAUUSDm)."
+            ),
+            user_prompt=f"STAGE1_INPUT_JSON: {json.dumps(stage1_ctx, separators=(',', ':'))}",
+            schema_model=JournalQaQueryPlan,
+            timeout_seconds=settings.ai_request_timeout_seconds,
+        )
+        query_plan = JournalQaQueryPlan.model_validate(stage1_res.data)
+
+        # Stage 2: Deterministic Python filtering & aggregation via Phase 3 analytics engine
+        subset = _filter_trades_by_plan(
+            closed_trades=ctx["closed_trades"],
+            plan=query_plan,
+            strategy_names=ctx["strategy_names"],
+            display_timezone=user_timezone,
+        )
+        open_subset = _filter_trades_by_plan(
+            closed_trades=open_trade_docs,
+            plan=query_plan,
+            strategy_names=ctx["strategy_names"],
+            display_timezone=user_timezone,
+        )
+        kpis, _curve, assumptions = compute_equity_and_kpis(
+            closed_trades=subset,
+            starting_balance=ctx["starting_balance"],
+            cash_movements=ctx["cash_movements"],
+            planned_entries_by_plan_id=ctx["planned_entries"],
+            open_trades_count=len(open_subset),
+            display_timezone=user_timezone,
+            fx_meta=ctx.get("fx_meta"),
+        )
+        strat_analytics = build_strategy_analytics(
+            closed_trades=subset,
+            strategy_names_by_id=ctx["strategy_names"],
+            assumptions=assumptions,
+        )
+        time_analytics = build_time_analytics(
+            closed_trades=subset,
+            display_timezone=user_timezone,
+            assumptions=assumptions,
+        )
+        risk_analytics = build_risk_execution_analytics(
+            closed_trades=subset,
+            account_names_by_id=ctx["account_names"],
+            kpis=kpis,
+            assumptions=assumptions,
+        )
+
+        recent_closed = sorted(subset, key=_trade_open_utc, reverse=True)
+        recent_open = sorted(open_subset, key=_trade_open_utc, reverse=True)
+        supporting_trade_ids = [str(t["_id"]) for t in recent_closed[:30]]
+        supporting_open_ids = [str(t["_id"]) for t in recent_open[:10]]
+        all_valid_ids = set(supporting_trade_ids) | set(supporting_open_ids)
+
+        deterministic_warnings = list(assumptions.sample_warnings)
+        if assumptions.multi_currency_warning:
+            deterministic_warnings.insert(0, assumptions.multi_currency_warning)
+        if len(subset) == 0 and len(open_subset) == 0:
+            deterministic_warnings.append("Zero matching trades found for these filters.")
+        elif len(subset) == 0 and len(open_subset) > 0:
+            deterministic_warnings.append(
+                f"Zero closed trades matched; {len(open_subset)} matching open trade(s) found."
+            )
+
+        stage2_verified = {
+            "question": question_wrapped,
+            "query_filters_used": {
+                **query_plan.model_dump(mode="json"),
+                "account_id": payload.account_id,
+                "date_from": payload.date_from.isoformat() if payload.date_from else None,
+                "date_to": payload.date_to.isoformat() if payload.date_to else None,
+                "reporting_currency": qa_reporting_currency,
+            },
+            "sample_size": len(subset),
+            "open_sample_size": len(open_subset),
+            "sample_warnings": deterministic_warnings,
+            "kpis": kpis.model_dump(mode="json"),
+            "breakdowns": {
+                "by_weekday": [s.model_dump(mode="json") for s in time_analytics.by_weekday],
+                "by_session": [s.model_dump(mode="json") for s in time_analytics.by_session],
+                "by_strategy": [s.model_dump(mode="json") for s in strat_analytics.by_strategy[:8]],
+                "by_execution_grade": [
+                    s.model_dump(mode="json") for s in risk_analytics.by_execution_grade
+                ],
+                "by_plan_adherence": [
+                    s.model_dump(mode="json") for s in risk_analytics.by_plan_adherence
+                ],
+            },
+            "matched_trades": [_compact_qa_trade_row(t) for t in recent_closed[:20]],
+            "open_matched_trades": [_compact_qa_trade_row(t) for t in recent_open[:10]],
+            "supporting_trade_ids": supporting_trade_ids,
+        }
+        redacted_s2, redactions = redact_context_payload(stage2_verified)
+        if q_red:
+            redactions.append("redacted_question_sensitive_text")
+
+        # Stage 3: Grounded Synthesis citing verified Stage-2 aggregates & matched trade details.
+        # Reuse stage1_res.model_used so Stage 3 avoids re-hitting a congested primary model.
+        stage3_res = await gateway.generate_json(
+            provider=provider,
+            model=stage1_res.model_used,
+            api_key=api_key,
+            base_url=_get_provider_base_url(settings, provider),
+            system_instruction=(
+                "You answer trading journal questions strictly from Stage-2 deterministic metrics "
+                "and verified matched_trades/open_matched_trades in VERIFIED_DATA_JSON. "
+                "Never calculate numbers yourself or invent trades. For entry/exit price or trade "
+                "questions, cite exact values from matched_trades/open_matched_trades and their "
+                "trade_id in evidence. Always mention sample_size and preserve sample_warnings "
+                "cleanly."
+            ),
+            user_prompt=f"VERIFIED_DATA_JSON: {json.dumps(redacted_s2, separators=(',', ':'))}",
+            schema_model=JournalQaResponseReport,
+            timeout_seconds=settings.ai_request_timeout_seconds,
+        )
+
+        output = _sanitize_evidence_refs(stage3_res.data, valid_ids=all_valid_ids)
+        output["question"] = payload.question
+        output["query_filters_used"] = stage2_verified["query_filters_used"]
+        output["sample_size"] = len(subset)
+        out_warnings = list(output.get("sample_warnings") or [])
+        for w in deterministic_warnings:
+            if w not in out_warnings:
+                out_warnings.append(w)
+        output["sample_warnings"] = out_warnings
+
+        combined_usage = TokenUsageMetrics(
+            input_tokens=stage1_res.token_usage.input_tokens + stage3_res.token_usage.input_tokens,
+            output_tokens=(
+                stage1_res.token_usage.output_tokens + stage3_res.token_usage.output_tokens
+            ),
+            total_tokens=stage1_res.token_usage.total_tokens + stage3_res.token_usage.total_tokens,
+            estimated_cost_usd=(
+                stage1_res.token_usage.estimated_cost_usd
+                + stage3_res.token_usage.estimated_cost_usd
+            ),
+        )
+        saved = await _persist_review(
+            db,
+            user_id=user_id,
+            review_type="qa_answer",
+            schema_version="1.0.0",
+            provider=provider,
+            model=stage3_res.model_used,
+            trade_ids=[ObjectId(tid) for tid in supporting_trade_ids],
+            media_ids=[],
+            input_hash=qa_input_hash,
+            redactions_applied=sorted(set(redactions)),
+            output_json=output,
+            token_usage=combined_usage,
+        )
     await record_audit_event(
         db,
         user_id=user_id,
@@ -1608,3 +1748,43 @@ async def answer_journal_question(
         metadata={"sample_size": len(subset), "provider": provider, "model": stage3_res.model_used},
     )
     return saved
+
+
+async def submit_ai_review_feedback(
+    db: Any,
+    *,
+    user_id: ObjectId,
+    review_id: str,
+    payload: AiReviewFeedbackRequest,
+    request_id: str | None,
+    ip_hash: str | None,
+) -> AiReviewPublic:
+    oid = parse_oid(review_id, "review_id")
+    existing = await db["ai_reviews"].find_one({"_id": oid, "user_id": user_id})
+    if existing is None:
+        raise DomainError("AI review not found", status_code=404)
+
+    feedback_doc = {
+        "rating": payload.rating,
+        "comment": payload.comment.strip(),
+        "updated_at": datetime.now(UTC),
+    }
+    await db["ai_reviews"].update_one(
+        {"_id": oid, "user_id": user_id},
+        {"$set": {"feedback": feedback_doc}},
+    )
+    updated = await db["ai_reviews"].find_one({"_id": oid, "user_id": user_id})
+    if updated is None:
+        raise DomainError("AI review not found", status_code=404)
+
+    await record_audit_event(
+        db,
+        user_id=user_id,
+        action="ai.feedback_recorded",
+        resource_type="ai_review",
+        resource_id=review_id,
+        request_id=request_id,
+        ip_hash=ip_hash,
+        metadata={"rating": payload.rating},
+    )
+    return _review_doc_to_public(updated)

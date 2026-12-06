@@ -688,6 +688,9 @@ export interface RiskExecutionAnalyticsResponse {
   by_instrument: SliceBreakdownItem[];
   by_asset_class: SliceBreakdownItem[];
   by_provenance: SliceBreakdownItem[];
+  by_emotion?: SliceBreakdownItem[];
+  by_confidence?: SliceBreakdownItem[];
+  by_mistake_tag?: SliceBreakdownItem[];
 }
 
 // --- Phase 4 AI Trade Review & Vision Extraction ---
@@ -784,6 +787,14 @@ export interface TokenUsageMetrics {
   estimated_cost_usd: string;
 }
 
+export type AiReviewFeedbackRating = "useful" | "wrong" | "uncertain";
+
+export interface AiReviewFeedback {
+  rating: AiReviewFeedbackRating;
+  comment: string;
+  updated_at: string;
+}
+
 export interface AiReview {
   id: string;
   user_id: string;
@@ -800,6 +811,7 @@ export interface AiReview {
   output_json: Record<string, unknown>;
   token_usage: TokenUsageMetrics;
   error_message: string | null;
+  feedback?: AiReviewFeedback | null;
   created_at: string;
 }
 
@@ -860,6 +872,9 @@ export interface TradingRuleSet {
   max_trades_per_day: number | null;
   max_consecutive_losses_per_day: number | null;
   max_risk_per_trade: string | null;
+  max_total_drawdown?: string | null;
+  max_trailing_drawdown?: string | null;
+  max_best_day_profit_share_pct?: string | null;
   require_stop_loss: boolean;
   require_initial_risk: boolean;
   require_playbook: boolean;
@@ -934,7 +949,7 @@ export interface CoachingLoopSummary {
   action_items: string[];
 }
 
-export type FxSource = "manual" | "frankfurter";
+export type FxSource = "manual" | "broker_settlement" | "frankfurter_ecb";
 
 export interface FxRate {
   id: string;
@@ -942,9 +957,8 @@ export interface FxRate {
   quote_currency: string;
   rate: string;
   rate_time: string;
-  source: FxSource;
+  source: string;
   created_at: string;
-  updated_at: string;
 }
 
 export interface FxSyncResponse {
@@ -959,6 +973,7 @@ export type StrategyGroupType =
   | "straddle"
   | "strangle"
   | "calendar"
+  | "basket"
   | "custom";
 
 export interface StrategyGroup {
@@ -967,11 +982,10 @@ export interface StrategyGroup {
   name: string;
   group_type: StrategyGroupType;
   trade_ids: string[];
+  combined_net_pnl: string;
+  currency: string;
   notes: string;
-  leg_count: number;
-  net_pnl: string;
   created_at: string;
-  updated_at: string;
 }
 
 export type CandleSource = "csv_import" | "manual" | "exness_candles" | "other";
@@ -1044,4 +1058,27 @@ export interface BackupVerificationResult {
   exported_at_utc: string;
   sha256_plaintext: string;
   collection_counts: Record<string, number>;
+}
+
+export interface BackupRestoreResult {
+  valid: boolean;
+  export_version: string;
+  user_id: string;
+  sha256_plaintext: string;
+  restored_counts: Record<string, number>;
+  skipped_existing_counts: Record<string, number>;
+}
+
+export interface BulkTradeUpdatePayload {
+  trade_ids: string[];
+  strategy_id?: string | null;
+  setup?: string | null;
+  timeframe?: string | null;
+  add_tags?: TradeTagItem[];
+  remove_tag_values?: string[];
+}
+
+export interface BulkTradeUpdateResponse {
+  updated_count: number;
+  trade_ids: string[];
 }

@@ -1,7 +1,10 @@
 # Secrets & local environment files (NEVER copy into Docker image)
 .env
 .env.*
+**/.env
+**/.env.*
 !.env.example
+!**/.env.example
 
 # VCS & CI
 .git

@@ -61,6 +61,14 @@ function PlanContent() {
   const [invalidationRaw, setInvalidationRaw] = useState("");
   const [checklistRaw, setChecklistRaw] = useState("");
 
+  // Playbook edit / version bump state
+  const [editingStrategy, setEditingStrategy] = useState<StrategyPlaybook | null>(null);
+  const [editStratName, setEditStratName] = useState("");
+  const [editStratDesc, setEditStratDesc] = useState("");
+  const [editEntryRulesRaw, setEditEntryRulesRaw] = useState("");
+  const [editInvalidationRaw, setEditInvalidationRaw] = useState("");
+  const [editChecklistRaw, setEditChecklistRaw] = useState("");
+
   // Conversion state
   const [convertingPlan, setConvertingPlan] = useState<TradePlan | null>(null);
   const [convExitPrice, setConvExitPrice] = useState("");
@@ -173,6 +181,59 @@ function PlanContent() {
       await loadAll();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Failed to convert plan to trade");
+    }
+  };
+
+  const handleSkipPlan = async (planId: string) => {
+    setError(null);
+    try {
+      await updatePlan(planId, { status: "skipped" });
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Failed to skip plan");
+    }
+  };
+
+  const openEditStrategy = (strategy: StrategyPlaybook) => {
+    setEditingStrategy(strategy);
+    setEditStratName(strategy.name);
+    setEditStratDesc(strategy.description);
+    setEditEntryRulesRaw(strategy.entry_rules.join("\n"));
+    setEditInvalidationRaw(strategy.invalidation_rules.join("\n"));
+    setEditChecklistRaw(strategy.checklist_items.map((c) => c.label).join("\n"));
+  };
+
+  const handleUpdateStrategy = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingStrategy) return;
+    setError(null);
+    try {
+      const checklistItems = editChecklistRaw
+        .split("\n")
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .map((label, idx) => ({
+          id: editingStrategy.checklist_items[idx]?.id ?? `chk-${idx + 1}`,
+          label,
+          required: editingStrategy.checklist_items[idx]?.required ?? true,
+        }));
+      await updateStrategy(editingStrategy.id, {
+        name: editStratName.trim() || editingStrategy.name,
+        description: editStratDesc.trim(),
+        entry_rules: editEntryRulesRaw
+          .split("\n")
+          .map((s) => s.trim())
+          .filter(Boolean),
+        invalidation_rules: editInvalidationRaw
+          .split("\n")
+          .map((s) => s.trim())
+          .filter(Boolean),
+        checklist_items: checklistItems,
+      });
+      setEditingStrategy(null);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Failed to update playbook version");
     }
   };
 
@@ -365,7 +426,7 @@ function PlanContent() {
                         <>
                           <button
                             type="button"
-                            onClick={() => void updatePlan(p.id, { status: "skipped" }).then(loadAll)}
+                            onClick={() => void handleSkipPlan(p.id)}
                             className="rounded border border-border px-2 py-1 text-[11px] text-muted hover:text-ink"
                           >
                             Mark Skipped
@@ -455,12 +516,10 @@ function PlanContent() {
                   </div>
                   <button
                     type="button"
-                    onClick={() =>
-                      void updateStrategy(s.id, { name: s.name }).then(() => loadAll())
-                    }
+                    onClick={() => openEditStrategy(s)}
                     className="rounded border border-border px-2.5 py-1 text-[11px] text-muted hover:text-ink"
                   >
-                    Bump Version
+                    Edit / New Version
                   </button>
                 </div>
                 {s.description && <p className="mt-1 text-xs text-muted">{s.description}</p>}
@@ -512,6 +571,99 @@ function PlanContent() {
                 className="rounded bg-accent px-3 py-1 text-xs font-medium text-white"
               >
                 Create Trade
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {editingStrategy && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+          <form
+            onSubmit={(e) => void handleUpdateStrategy(e)}
+            className="w-full max-w-md space-y-3 rounded-lg border border-border bg-surface p-5"
+          >
+            <h3 className="text-sm font-semibold">
+              Update Playbook &rarr; v{editingStrategy.version + 1}
+            </h3>
+            <p className="text-xs text-muted">
+              Saving creates an immutable new playbook version while preserving older trades on v
+              {editingStrategy.version}.
+            </p>
+            <div>
+              <label htmlFor="edit-strat-name" className="block text-xs text-muted">
+                Playbook Name
+              </label>
+              <input
+                id="edit-strat-name"
+                type="text"
+                required
+                value={editStratName}
+                onChange={(e) => setEditStratName(e.target.value)}
+                className="mt-1 w-full rounded border border-border bg-canvas px-2.5 py-1.5 text-xs"
+              />
+            </div>
+            <div>
+              <label htmlFor="edit-strat-desc" className="block text-xs text-muted">
+                Description
+              </label>
+              <textarea
+                id="edit-strat-desc"
+                rows={2}
+                value={editStratDesc}
+                onChange={(e) => setEditStratDesc(e.target.value)}
+                className="mt-1 w-full rounded border border-border bg-canvas px-2.5 py-1.5 text-xs"
+              />
+            </div>
+            <div>
+              <label htmlFor="edit-strat-entry" className="block text-xs text-muted">
+                Entry Rules (one per line)
+              </label>
+              <textarea
+                id="edit-strat-entry"
+                rows={2}
+                value={editEntryRulesRaw}
+                onChange={(e) => setEditEntryRulesRaw(e.target.value)}
+                className="mt-1 w-full rounded border border-border bg-canvas px-2.5 py-1.5 text-xs"
+              />
+            </div>
+            <div>
+              <label htmlFor="edit-strat-invalid" className="block text-xs text-muted">
+                Invalidation Rules (one per line)
+              </label>
+              <textarea
+                id="edit-strat-invalid"
+                rows={2}
+                value={editInvalidationRaw}
+                onChange={(e) => setEditInvalidationRaw(e.target.value)}
+                className="mt-1 w-full rounded border border-border bg-canvas px-2.5 py-1.5 text-xs"
+              />
+            </div>
+            <div>
+              <label htmlFor="edit-strat-checklist" className="block text-xs text-muted">
+                Checklist Items (one per line)
+              </label>
+              <textarea
+                id="edit-strat-checklist"
+                rows={2}
+                value={editChecklistRaw}
+                onChange={(e) => setEditChecklistRaw(e.target.value)}
+                className="mt-1 w-full rounded border border-border bg-canvas px-2.5 py-1.5 text-xs"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setEditingStrategy(null)}
+                className="rounded border border-border px-3 py-1 text-xs text-muted"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="rounded bg-accent px-3 py-1 text-xs font-medium text-white"
+              >
+                Save v{editingStrategy.version + 1}
               </button>
             </div>
           </form>

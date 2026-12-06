@@ -279,9 +279,14 @@ def parse_decimal_cell(raw_val: Any, decimal_format: DecimalFormat) -> Decimal:
             # 1,234.56 -> 1234.56
             if "," in text and "." in text:
                 text = text.replace(",", "")
-            elif text.count(",") == 1 and "." not in text:
-                # Handle plain comma string accidentally saved in dot mode if 1-2 decimals
-                text = text.replace(",", "")
+            elif "," in text and "." not in text:
+                # Only treat comma as thousands grouping when formatted as N,NNN[,NNN]
+                if re.fullmatch(r"[+-]?\d{1,3}(?:,\d{3})+", text):
+                    text = text.replace(",", "")
+                else:
+                    raise ValueError(
+                        f"Comma decimal {raw_val!r} requires decimal_format='comma'"
+                    )
         try:
             val = Decimal(text)
         except InvalidOperation as exc:

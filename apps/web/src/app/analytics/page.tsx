@@ -167,14 +167,27 @@ function AnalyticsContent() {
   );
 
   const loadMeta = useCallback(async () => {
-    const [accts, strats, trs] = await Promise.all([
+    const [accts, strats, firstPage] = await Promise.all([
       listAccounts(),
       listStrategies(true),
-      listTrades({ limit: 200 }),
+      listTrades({ limit: 200, offset: 0 }),
     ]);
+    const collected = [...firstPage.items];
+    let offset = firstPage.items.length;
+    while (
+      collected.length < firstPage.total &&
+      offset < 2000 &&
+      collected.length > 0 &&
+      firstPage.items.length >= 200
+    ) {
+      const nextPage = await listTrades({ limit: 200, offset });
+      if (nextPage.items.length === 0) break;
+      collected.push(...nextPage.items);
+      offset += nextPage.items.length;
+    }
     setAccounts(accts);
     setStrategies(strats);
-    setAllTrades(trs.items);
+    setAllTrades(collected);
   }, []);
 
   const loadAnalytics = useCallback(async () => {
@@ -672,6 +685,27 @@ function AnalyticsContent() {
               items={[...riskData.by_instrument, ...riskData.by_provenance]}
               selectedKey={drillTitle}
               onSelect={(s) => selectSlice("Instruments & Provenance", s)}
+            />
+          </div>
+
+          <div className="grid gap-5 lg:grid-cols-3">
+            <SliceTable
+              title="Pre-Trade Emotion"
+              items={riskData.by_emotion ?? []}
+              selectedKey={drillTitle}
+              onSelect={(s) => selectSlice("Pre-Trade Emotion", s)}
+            />
+            <SliceTable
+              title="Confidence Score"
+              items={riskData.by_confidence ?? []}
+              selectedKey={drillTitle}
+              onSelect={(s) => selectSlice("Confidence Score", s)}
+            />
+            <SliceTable
+              title="Mistake & Emotion Tags"
+              items={riskData.by_mistake_tag ?? []}
+              selectedKey={drillTitle}
+              onSelect={(s) => selectSlice("Mistake & Emotion Tags", s)}
             />
           </div>
         </div>

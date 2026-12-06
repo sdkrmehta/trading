@@ -307,6 +307,7 @@ async def create_test_client(
     exness_transport_factory: Any = None,
     storage_override: Any = None,
     base_url: str = "http://testserver",
+    client_headers: dict[str, str] | None = None,
     **setting_overrides: Any,
 ) -> AsyncIterator[tuple[AsyncClient, Any, Settings]]:
     settings = make_test_settings(**setting_overrides)
@@ -333,7 +334,11 @@ async def create_test_client(
 
     async with app.router.lifespan_context(app):
         transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url=base_url) as client:
+        async with AsyncClient(
+            transport=transport,
+            base_url=base_url,
+            headers=client_headers,
+        ) as client:
             yield client, mongo_manager, settings
 
     if use_real_mongo and mongo_manager._client is not None:

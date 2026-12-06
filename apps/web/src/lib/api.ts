@@ -5,6 +5,7 @@ import type {
   AiConnectionTestResponse,
   AiProviderName,
   AiReview,
+  AiReviewFeedbackRating,
   AiReviewType,
   AiSettings,
   AiUsageSummary,
@@ -13,7 +14,10 @@ import type {
   AssetClass,
   AuditLogList,
   AuthStatus,
+  BackupRestoreResult,
   BackupVerificationResult,
+  BulkTradeUpdatePayload,
+  BulkTradeUpdateResponse,
   CalendarMonthResponse,
   CandleImportResponse,
   CandleSource,
@@ -79,11 +83,14 @@ export class ApiError extends Error {
 
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   const isFormData = typeof FormData !== "undefined" && init?.body instanceof FormData;
+  const method = (init?.method ?? "GET").toUpperCase();
+  const isMutation = !["GET", "HEAD", "OPTIONS"].includes(method);
   const response = await fetch(`/api/v1${path}`, {
     ...init,
     credentials: "include",
     headers: {
       ...(isFormData ? {} : { "Content-Type": "application/json" }),
+      ...(isMutation ? { "X-Requested-With": "TradingJournal" } : {}),
       ...(init?.headers ?? {}),
     },
   });
@@ -893,8 +900,19 @@ export function askAiCoach(payload: {
   account_id?: string | null;
   provider?: AiProviderName;
   model?: string;
+  force_refresh?: boolean;
 }): Promise<AiReview> {
   return requestJson<AiReview>("/ai/qa", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function submitAiReviewFeedback(
+  reviewId: string,
+  payload: { rating: AiReviewFeedbackRating; comment?: string }
+): Promise<AiReview> {
+  return requestJson<AiReview>(`/ai/reviews/${encodeURIComponent(reviewId)}/feedback`, {
     method: "POST",
     body: JSON.stringify(payload),
   });
@@ -915,6 +933,9 @@ export function createRuleSet(payload: {
   max_trades_per_day?: number | null;
   max_consecutive_losses_per_day?: number | null;
   max_risk_per_trade?: string | null;
+  max_total_drawdown?: string | null;
+  max_trailing_drawdown?: string | null;
+  max_best_day_profit_share_pct?: string | null;
   require_stop_loss?: boolean;
   require_initial_risk?: boolean;
   require_playbook?: boolean;
@@ -938,6 +959,9 @@ export function updateRuleSet(
     is_active?: boolean;
     max_daily_loss?: string | null;
     max_trades_per_day?: number | null;
+    max_total_drawdown?: string | null;
+    max_trailing_drawdown?: string | null;
+    max_best_day_profit_share_pct?: string | null;
   }
 ): Promise<TradingRuleSet> {
   return requestJson<TradingRuleSet>(`/rules/${ruleId}`, {
@@ -1042,6 +1066,22 @@ export function verifyEncryptedBackup(file: File): Promise<BackupVerificationRes
   return requestJson<BackupVerificationResult>("/exports/backup/verify", {
     method: "POST",
     body: form,
+  });
+}
+
+export function restoreEncryptedBackup(file: File): Promise<BackupRestoreResult> {
+  const form = new FormData();
+  form.append("file", file);
+  return requestJson<BackupRestoreResult>("/exports/backup/restore", {
+    method: "POST",
+    body: form,
+  });
+}
+
+export function bulkUpdateTrades(payload: BulkTradeUpdatePayload): Promise<BulkTradeUpdateResponse> {
+  return requestJson<BulkTradeUpdateResponse>("/trades/bulk-update", {
+    method: "POST",
+    body: JSON.stringify(payload),
   });
 }
 

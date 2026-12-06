@@ -9,8 +9,9 @@ from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Literal
 
 from app.core.decimal_utils import to_decimal
+from app.models.instrument import ProfitCalcMode
 from app.services.import_parser import parse_datetime_cell
-from app.services.ledger_engine import compute_r_multiple
+from app.services.ledger_engine import calculate_leg_gross_pnl, compute_r_multiple
 
 _QUANT_8 = Decimal("0.00000001")
 
@@ -116,9 +117,26 @@ def _bar_pnl(
     qty: Decimal,
     contract_size: Decimal,
     fees: Decimal,
+    profit_calc_mode: ProfitCalcMode = "cfd",
+    quote_to_account_rate: Decimal | None = None,
+    quote_currency: str | None = None,
+    base_currency: str | None = None,
+    account_currency: str | None = None,
 ) -> tuple[Decimal, Decimal]:
-    diff = (exit_price - entry_price) if direction == "long" else (entry_price - exit_price)
-    gross = _q8(diff * qty * contract_size)
+    gross = _q8(
+        calculate_leg_gross_pnl(
+            entry_price=entry_price,
+            exit_price=exit_price,
+            qty=qty,
+            contract_size=contract_size,
+            direction=direction,
+            profit_calc_mode=profit_calc_mode,
+            quote_to_account_rate=quote_to_account_rate,
+            quote_currency=quote_currency,
+            base_currency=base_currency,
+            account_currency=account_currency,
+        )
+    )
     return gross, _q8(gross - fees)
 
 
@@ -200,6 +218,11 @@ def simulate_trade_replay(
     slippage_points: Decimal = Decimal("0"),
     simulated_commission: Decimal | None = None,
     conservative_stop_first: bool = True,
+    profit_calc_mode: ProfitCalcMode = "cfd",
+    quote_to_account_rate: Decimal | None = None,
+    quote_currency: str | None = None,
+    base_currency: str | None = None,
+    account_currency: str | None = None,
 ) -> SimulatedReplayResult:
     """Run deterministic candle-by-candle replay and what-if exit evaluation."""
     fees = simulated_commission if simulated_commission is not None else actual_fees
@@ -301,6 +324,11 @@ def simulate_trade_replay(
                 qty=qty,
                 contract_size=contract_size,
                 fees=fees,
+                profit_calc_mode=profit_calc_mode,
+                quote_to_account_rate=quote_to_account_rate,
+                quote_currency=quote_currency,
+                base_currency=base_currency,
+                account_currency=account_currency,
             )
         else:
             gross_now, net_now = _bar_pnl(
@@ -310,6 +338,11 @@ def simulate_trade_replay(
                 qty=qty,
                 contract_size=contract_size,
                 fees=fees,
+                profit_calc_mode=profit_calc_mode,
+                quote_to_account_rate=quote_to_account_rate,
+                quote_currency=quote_currency,
+                base_currency=base_currency,
+                account_currency=account_currency,
             )
             if idx == len(candles) - 1 and not exited:
                 event = "end_of_window"
@@ -324,6 +357,11 @@ def simulate_trade_replay(
                     qty=qty,
                     contract_size=contract_size,
                     fees=fees,
+                    profit_calc_mode=profit_calc_mode,
+                    quote_to_account_rate=quote_to_account_rate,
+                    quote_currency=quote_currency,
+                    base_currency=base_currency,
+                    account_currency=account_currency,
                 )
 
         if idx == len(candles) - 1 or (exited and event != "none"):

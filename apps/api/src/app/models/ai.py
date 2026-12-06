@@ -17,6 +17,20 @@ ReviewType = Literal[
     "qa_answer",
 ]
 ConfidenceLevel = Literal["high", "medium", "low"]
+AiReviewFeedbackRating = Literal["useful", "wrong", "uncertain"]
+
+
+class AiReviewFeedback(BaseModel):
+    rating: AiReviewFeedbackRating
+    comment: str = ""
+    updated_at: datetime
+
+
+class AiReviewFeedbackRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    rating: AiReviewFeedbackRating
+    comment: str = Field(default="", max_length=1000)
 
 
 class EvidenceRef(BaseModel):
@@ -171,6 +185,7 @@ class AiReviewPublic(BaseModel):
     output_json: dict[str, Any] = Field(default_factory=dict)
     token_usage: TokenUsageMetrics
     error_message: str | None = None
+    feedback: AiReviewFeedback | None = None
     created_at: datetime
 
 
@@ -243,6 +258,7 @@ class JournalQaRequest(BaseModel):
     account_id: str | None = None
     provider: ProviderName | None = None
     model: str | None = Field(default=None, max_length=120)
+    force_refresh: bool = False
 
 
 class AiSettingsUpdateRequest(BaseModel):

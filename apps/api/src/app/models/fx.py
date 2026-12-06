@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Literal
 
@@ -17,7 +17,7 @@ class FxRateUpsertRequest(BaseModel):
     base_currency: str = Field(min_length=3, max_length=3)
     quote_currency: str = Field(min_length=3, max_length=3)
     rate: DecimalStr = Field(gt=Decimal("0"))
-    rate_time: datetime
+    rate_time: datetime = Field(default_factory=lambda: datetime.now(UTC))
     source: FxSource = "manual"
 
     @field_validator("base_currency", "quote_currency")
