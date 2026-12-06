@@ -40,6 +40,8 @@ describe("AppShell", () => {
     for (const item of NAV_ITEMS) {
       expect(screen.getAllByText(item.label).length).toBeGreaterThanOrEqual(1);
     }
+    expect(screen.getAllByAltText("Trading Journal logo").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText("TRADING WORKSTATION")).toBeInTheDocument();
     expect(screen.getByText("TZ: Asia/Kolkata")).toBeInTheDocument();
     expect(screen.getByText("BASE: INR")).toBeInTheDocument();
   });

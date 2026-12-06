@@ -64,6 +64,7 @@ COPY --from=api-builder /app/apps/api/pyproject.toml /app/apps/api/pyproject.tom
 # Frontend standalone bundle & static assets
 COPY --from=web-builder /build/apps/web/.next/standalone /app/apps/web/
 COPY --from=web-builder /build/apps/web/.next/static /app/apps/web/.next/static
+COPY --from=web-builder /build/apps/web/public /app/apps/web/public
 
 # Process supervisor & startup entrypoint
 COPY docker/ /app/docker/

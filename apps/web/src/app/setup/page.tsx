@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import React, { useEffect, useState } from "react";
+import { BrandLogo } from "@/components/BrandLogo";
 import { ApiError, getAuthStatus, setupOwner } from "@/lib/api";
 
 const COMMON_TIMEZONES = [
@@ -86,13 +87,18 @@ export default function SetupPage() {
     <main className="flex min-h-screen items-center justify-center bg-canvas p-4">
       <div className="w-full max-w-md rounded-lg border border-border bg-surface p-6">
         <div className="border-b border-border pb-4">
-          <p className="font-mono text-xs uppercase tracking-wider text-accent">
-            Initial Bootstrap
-          </p>
-          <h1 className="mt-1 text-xl font-semibold tracking-tight text-ink">
-            Create Journal Owner Account
-          </h1>
-          <p className="mt-1 text-xs text-muted">
+          <div className="flex items-center gap-3">
+            <BrandLogo size="lg" showText={false} />
+            <div>
+              <p className="font-mono text-xs uppercase tracking-wider text-accent">
+                Initial Bootstrap
+              </p>
+              <h1 className="mt-0.5 text-xl font-semibold tracking-tight text-ink">
+                Create Journal Owner Account
+              </h1>
+            </div>
+          </div>
+          <p className="mt-2.5 text-xs text-muted">
             One-time setup for your private journal. Public registration stays disabled by default.
           </p>
         </div>

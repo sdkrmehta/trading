@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { ApiError, getAuthStatus, getMe, logoutUser } from "@/lib/api";
 import type { UserProfile } from "@/lib/types";
+import { BrandLogo } from "./BrandLogo";
 import { useTheme } from "./ThemeProvider";
 
 export interface NavItem {
@@ -114,10 +115,9 @@ export function AppShell({ children }: AppShellProps) {
     <div className="flex min-h-screen bg-canvas text-ink">
       <aside className="hidden w-60 shrink-0 flex-col border-r border-border bg-surface md:flex">
         <div className="flex h-14 items-center justify-between border-b border-border px-4">
-          <div>
-            <div className="text-sm font-semibold tracking-tight">Trading Journal</div>
-            <div className="font-mono text-[11px] text-muted">PHASE 7 RELEASE READY</div>
-          </div>
+          <Link href="/" className="min-w-0">
+            <BrandLogo size="md" subtitle="TRADING WORKSTATION" />
+          </Link>
         </div>
 
         <nav className="flex-1 space-y-1 p-3" aria-label="Main navigation">
@@ -158,7 +158,9 @@ export function AppShell({ children }: AppShellProps) {
       <div className="flex min-w-0 flex-1 flex-col">
         <header className="flex h-14 items-center justify-between border-b border-border bg-surface px-4 md:px-6">
           <div className="flex items-center gap-3">
-            <span className="font-semibold md:hidden">Trading Journal</span>
+            <Link href="/" className="md:hidden">
+              <BrandLogo size="sm" compact />
+            </Link>
             <div className="hidden items-center gap-2 font-mono text-xs text-muted sm:flex">
               <span className="rounded bg-elevated px-2 py-0.5 text-ink">
                 TZ: {user.timezone}

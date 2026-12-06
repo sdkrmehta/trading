@@ -28,6 +28,7 @@ describe("LoginPage", () => {
 
     await waitFor(() => {
       expect(screen.getByRole("heading", { name: /Sign in to Trading Journal/i })).toBeInTheDocument();
+      expect(screen.getByAltText("Trading Journal logo")).toBeInTheDocument();
     });
 
     fireEvent.change(screen.getByLabelText("Email"), {
