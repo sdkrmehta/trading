@@ -10,10 +10,12 @@ import pytest
 from bson import ObjectId
 from cryptography.fernet import Fernet
 from PIL import Image
+from pymongo import ASCENDING, DESCENDING, IndexModel
 
 from app.connectors.exness.client import validate_exness_base_url
 from app.core.decimal_utils import to_decimal
 from app.core.security import SecretBox
+from app.db.indexes import ensure_indexes
 from app.services.account_service import DomainError
 from app.services.ai_gateway import ToolFreeHttpAiGateway
 from app.services.analytics_engine import build_overview_analytics
@@ -24,7 +26,7 @@ from app.services.media_service import process_screenshot_image
 from app.services.media_storage import build_object_storage
 from app.services.trade_service import build_reconstructed_roundtrip_doc
 from app.worker import _execute_claimed_maintenance_job, claim_next_job, enqueue_background_job
-from tests.conftest import create_test_client
+from tests.conftest import InMemoryDatabase, create_test_client
 
 
 async def _setup_owner_and_account(
@@ -1441,3 +1443,36 @@ async def test_risk_execution_analytics_includes_psychology_and_mistake_slices()
         assert any(s["label"] == "Calm" for s in rk["by_emotion"])
         assert any(s["label"] == "4/5" for s in rk["by_confidence"])
         assert any("mistake:chasing" in s["label"] for s in rk["by_mistake_tag"])
+
+
+@pytest.mark.asyncio
+async def test_ensure_indexes_migrates_legacy_conflicting_fx_rates_index() -> None:
+    db = InMemoryDatabase()
+    legacy_fx_index = IndexModel(
+        [
+            ("base_currency", ASCENDING),
+            ("quote_currency", ASCENDING),
+            ("rate_time", DESCENDING),
+            ("source", ASCENDING),
+        ],
+        unique=True,
+        name="uq_fx_rates_pair_time",
+    )
+    await db["fx_rates"].create_indexes([legacy_fx_index])
+
+    # Recreates conflicting index cleanly without throwing IndexKeySpecsConflict (code 86)
+    verified = await ensure_indexes(db)
+    assert verified > 0
+
+    info = await db["fx_rates"].index_information()
+    assert "uq_fx_rates_pair_time" in info
+    assert info["uq_fx_rates_pair_time"]["key"] == [
+        ("user_id", ASCENDING),
+        ("base_currency", ASCENDING),
+        ("quote_currency", ASCENDING),
+        ("rate_time", DESCENDING),
+        ("source", ASCENDING),
+    ]
+
+    # Second run remains cleanly idempotent
+    assert await ensure_indexes(db) == verified

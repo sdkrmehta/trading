@@ -1,8 +1,13 @@
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from typing import Any
 
+import structlog
 from pymongo import ASCENDING, DESCENDING, IndexModel
+from pymongo.errors import OperationFailure
+
+logger = structlog.get_logger(__name__)
 
 # Complete Phase 0 + core Phase 1+ collection index specification.
 # Keeps all user-owned collections strictly scoped by user_id from day one.
@@ -281,12 +286,103 @@ COLLECTION_INDEXES: dict[str, list[IndexModel]] = {
 }
 
 
+def _normalize_index_key(raw_key: Any) -> list[tuple[str, Any]]:
+    """Normalize index key specs from PyMongo IndexModel SON or index_information lists."""
+    items = raw_key.items() if isinstance(raw_key, Mapping) else raw_key
+    if not isinstance(items, (list, tuple)) and not isinstance(raw_key, Mapping):
+        return []
+    normalized: list[tuple[str, Any]] = []
+    for k, v in items:
+        norm_v = int(v) if isinstance(v, float) and v.is_integer() else v
+        normalized.append((str(k), norm_v))
+    return normalized
+
+
+def _index_specs_match(existing: Mapping[str, Any], desired_doc: Mapping[str, Any]) -> bool:
+    """Return True when existing MongoDB index metadata matches the requested IndexModel spec."""
+    if _normalize_index_key(existing.get("key")) != _normalize_index_key(desired_doc.get("key")):
+        return False
+    if bool(existing.get("unique", False)) != bool(desired_doc.get("unique", False)):
+        return False
+    if existing.get("partialFilterExpression") != desired_doc.get("partialFilterExpression"):
+        return False
+    return bool(existing.get("expireAfterSeconds") == desired_doc.get("expireAfterSeconds"))
+
+
+async def _reconcile_collection_indexes(
+    coll: Any,
+    *,
+    collection_name: str,
+    indexes: Sequence[IndexModel],
+) -> None:
+    """Drop stale indexes whose key/options conflict with current schema before create_indexes."""
+    if not (hasattr(coll, "index_information") and hasattr(coll, "drop_index")):
+        return
+
+    try:
+        existing_info: dict[str, Any] = await coll.index_information()
+    except OperationFailure as exc:
+        if exc.code == 26:  # NamespaceNotFound: collection not yet created
+            return
+        raise
+
+    for idx_model in indexes:
+        desired_doc = idx_model.document
+        desired_name = str(desired_doc.get("name") or "")
+        desired_key = _normalize_index_key(desired_doc.get("key"))
+
+        names_to_drop: list[str] = []
+        if (
+            desired_name
+            and desired_name in existing_info
+            and not _index_specs_match(existing_info[desired_name], desired_doc)
+        ):
+            names_to_drop.append(desired_name)
+
+        for existing_name, existing_meta in existing_info.items():
+            if existing_name == "_id_" or existing_name == desired_name:
+                continue
+            if _normalize_index_key(existing_meta.get("key")) == desired_key and not (
+                _index_specs_match(existing_meta, desired_doc)
+            ):
+                names_to_drop.append(str(existing_name))
+
+        for stale_name in names_to_drop:
+            try:
+                logger.warning(
+                    "Dropping superseded MongoDB index before recreating",
+                    collection=collection_name,
+                    index_name=stale_name,
+                )
+                await coll.drop_index(stale_name)
+                existing_info.pop(stale_name, None)
+            except OperationFailure as drop_exc:
+                if drop_exc.code != 27:  # IndexNotFound from concurrent worker/API startup
+                    raise
+
+
 async def ensure_indexes(db: Any) -> int:
-    """Create all required MongoDB indexes idempotently and return count created/verified."""
+    """Create and migrate all required MongoDB indexes idempotently."""
     total = 0
     for collection_name, indexes in COLLECTION_INDEXES.items():
         if not indexes:
             continue
-        await db[collection_name].create_indexes(indexes)
+        coll = db[collection_name]
+        await _reconcile_collection_indexes(
+            coll,
+            collection_name=collection_name,
+            indexes=indexes,
+        )
+        try:
+            await coll.create_indexes(indexes)
+        except OperationFailure as exc:
+            if exc.code not in (85, 86):
+                raise
+            await _reconcile_collection_indexes(
+                coll,
+                collection_name=collection_name,
+                indexes=indexes,
+            )
+            await coll.create_indexes(indexes)
         total += len(indexes)
     return total

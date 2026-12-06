@@ -144,15 +144,51 @@ class InMemoryCollection:
         self._indexes: list[IndexModel] = []
 
     async def create_indexes(self, indexes: list[IndexModel]) -> list[str]:
-        existing = {idx.document.get("name") for idx in self._indexes}
+        existing_names = {idx.document.get("name"): i for i, idx in enumerate(self._indexes)}
         created: list[str] = []
         for idx in indexes:
             idx_name = str(idx.document.get("name") or len(self._indexes))
-            if idx_name not in existing:
+            if idx_name in existing_names:
+                existing_idx = self._indexes[existing_names[idx_name]]
+                if dict(existing_idx.document) != dict(idx.document):
+                    from pymongo.errors import OperationFailure
+
+                    raise OperationFailure(
+                        f"IndexKeySpecsConflict for existing index '{idx_name}'",
+                        code=86,
+                    )
+            else:
                 self._indexes.append(idx)
-                existing.add(idx_name)
+                existing_names[idx_name] = len(self._indexes) - 1
             created.append(idx_name)
         return created
+
+    async def index_information(self) -> dict[str, dict[str, Any]]:
+        info: dict[str, dict[str, Any]] = {"_id_": {"v": 2, "key": [("_id", 1)]}}
+        for idx in self._indexes:
+            doc = idx.document
+            name = str(doc.get("name") or "")
+            entry: dict[str, Any] = {
+                "v": 2,
+                "key": list(doc["key"].items()),
+            }
+            if doc.get("unique"):
+                entry["unique"] = True
+            if doc.get("partialFilterExpression") is not None:
+                entry["partialFilterExpression"] = doc["partialFilterExpression"]
+            if doc.get("expireAfterSeconds") is not None:
+                entry["expireAfterSeconds"] = doc["expireAfterSeconds"]
+            info[name] = entry
+        return info
+
+    async def drop_index(self, index_or_name: str) -> None:
+        for i, idx in enumerate(self._indexes):
+            if str(idx.document.get("name") or "") == index_or_name:
+                self._indexes.pop(i)
+                return
+        from pymongo.errors import OperationFailure
+
+        raise OperationFailure(f"index not found with name [{index_or_name}]", code=27)
 
     def _check_unique(self, candidate: dict[str, Any], ignore_id: ObjectId | None = None) -> None:
         for idx in self._indexes:
