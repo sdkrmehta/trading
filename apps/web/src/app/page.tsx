@@ -221,6 +221,7 @@ export default function OverviewPage() {
               showCashAdjusted={
                 overview?.equity_curve.some((pt) => pt.event_type === "cash_movement") ?? false
               }
+              defaultMode="realized"
             />
           </section>
 
