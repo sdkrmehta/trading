@@ -55,7 +55,7 @@ services:
       - key: APP_PUBLIC_URL
         value: ""
 
-      # --- Optional First-Run Owner Bootstrap (leave empty to use /setup UI) ---
+      # --- Optional Owner Bootstrap & Password Sync (leave empty to use /setup UI) ---
       - key: BOOTSTRAP_OWNER_EMAIL
         value: ""
       - key: BOOTSTRAP_OWNER_PASSWORD
@@ -64,6 +64,8 @@ services:
         value: UTC
       - key: BOOTSTRAP_OWNER_BASE_CURRENCY
         value: USD
+      - key: BOOTSTRAP_OWNER_RESET
+        value: "false"
 
       # --- Cloudinary Media & Encrypted Backup Storage (Server-Side Only) ---
       - key: CLOUDINARY_CLOUD_NAME

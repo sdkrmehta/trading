@@ -341,7 +341,38 @@ async def test_bootstrap_owner_reset_and_quoted_fernet_key() -> None:
         bootstrap_owner_password="OldStrongPassword123!",
         bootstrap_owner_reset=False,
     ) as (client, mongo, _settings):
-        # Owner created on initial boot; non-reset bootstrap leaves existing credentials intact
+        # Owner created on initial boot; changing BOOTSTRAP_OWNER_PASSWORD updates password
+        login_init = await client.post(
+            "/api/v1/auth/login",
+            json={"email": "old-owner@example.com", "password": "OldStrongPassword123!"},
+        )
+        assert login_init.status_code == 200
+
+        sync_pass_settings = make_test_settings(
+            bootstrap_owner_email="old-owner@example.com",
+            bootstrap_owner_password="RotatedStrongPassword123!",
+            bootstrap_owner_reset=False,
+        )
+        synced = await bootstrap_owner_from_env(mongo.db, sync_pass_settings)
+        assert synced is True
+        # Existing sessions are revoked and new password works while old password is rejected
+        assert (await client.get("/api/v1/auth/me")).status_code == 401
+        assert (
+            await client.post(
+                "/api/v1/auth/login",
+                json={"email": "old-owner@example.com", "password": "OldStrongPassword123!"},
+            )
+        ).status_code == 401
+        login_rotated = await client.post(
+            "/api/v1/auth/login",
+            json={"email": "old-owner@example.com", "password": "RotatedStrongPassword123!"},
+        )
+        assert login_rotated.status_code == 200
+        # Re-running with matching password does NOT revoke active sessions
+        assert await bootstrap_owner_from_env(mongo.db, sync_pass_settings) is False
+        assert (await client.get("/api/v1/auth/me")).status_code == 200
+
+        # Non-reset bootstrap to a different email still leaves existing owner untouched
         no_reset_settings = make_test_settings(
             bootstrap_owner_email="new-owner@example.com",
             bootstrap_owner_password="NewStrongPassword123!",
@@ -352,7 +383,7 @@ async def test_bootstrap_owner_reset_and_quoted_fernet_key() -> None:
         existing = await mongo.db["users"].find_one({"role": "owner"})
         assert existing is not None
         assert existing["email"] == "old-owner@example.com"
-        assert verify_password(existing["password_hash"], "OldStrongPassword123!")
+        assert verify_password(existing["password_hash"], "RotatedStrongPassword123!")
 
         # Explicit BOOTSTRAP_OWNER_RESET=true updates owner email/password cleanly
         reset_settings = make_test_settings(
@@ -365,7 +396,7 @@ async def test_bootstrap_owner_reset_and_quoted_fernet_key() -> None:
 
         login_old = await client.post(
             "/api/v1/auth/login",
-            json={"email": "old-owner@example.com", "password": "OldStrongPassword123!"},
+            json={"email": "old-owner@example.com", "password": "RotatedStrongPassword123!"},
         )
         assert login_old.status_code == 401
 
@@ -375,6 +406,16 @@ async def test_bootstrap_owner_reset_and_quoted_fernet_key() -> None:
         )
         assert login_new.status_code == 200
         assert login_new.json()["email"] == "new-owner@example.com"
+
+
+def test_dev_settings_do_not_use_hardcoded_credentials() -> None:
+    s1 = Settings(_env_file=None)  # type: ignore[call-arg]
+    s2 = Settings(_env_file=None)  # type: ignore[call-arg]
+    assert s1.session_secret.get_secret_value() != s2.session_secret.get_secret_value()
+    assert (
+        s1.credentials_encryption_key.get_secret_value()
+        != s2.credentials_encryption_key.get_secret_value()
+    )
 
 
 

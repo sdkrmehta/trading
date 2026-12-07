@@ -7,13 +7,21 @@ from zoneinfo import ZoneInfo
 import structlog
 
 from app.core.config import Settings
-from app.core.security import hash_password
+from app.core.security import hash_password, verify_password
+from app.services.audit_service import record_audit_event
 
 logger = structlog.get_logger(__name__)
 
 
+async def _revoke_user_sessions(db: Any, user_id: Any) -> int:
+    existing_sessions = await db["auth_sessions"].find({"user_id": user_id}).to_list(length=500)
+    for sess in existing_sessions:
+        await db["auth_sessions"].delete_one({"_id": sess["_id"]})
+    return len(existing_sessions)
+
+
 async def bootstrap_owner_from_env(db: Any, settings: Settings) -> bool:
-    """Optionally bootstrap (or reset if BOOTSTRAP_OWNER_RESET=true) the initial owner user."""
+    """Create initial owner or sync BOOTSTRAP_OWNER_PASSWORD for matching owner on startup."""
     if (
         not settings.bootstrap_owner_email
         or not settings.bootstrap_owner_email.strip()
@@ -32,45 +40,86 @@ async def bootstrap_owner_from_env(db: Any, settings: Settings) -> bool:
 
     target_email = settings.bootstrap_owner_email.strip().lower()
     target_ccy = settings.bootstrap_owner_base_currency.strip().upper()[:3] or "USD"
-    password_hash = hash_password(settings.bootstrap_owner_password.get_secret_value())
+    raw_password = settings.bootstrap_owner_password.get_secret_value()
     now = datetime.now(UTC)
 
     user_count = await db["users"].count_documents({})
     if user_count > 0:
-        if not settings.bootstrap_owner_reset:
+        if settings.bootstrap_owner_reset:
+            existing_owner = await db["users"].find_one({"role": "owner"})
+            if existing_owner is None:
+                existing_owner = await db["users"].find_one({})
+            if existing_owner is None:
+                return False
+            password_hash = hash_password(raw_password)
+            await db["users"].update_one(
+                {"_id": existing_owner["_id"]},
+                {
+                    "$set": {
+                        "email": target_email,
+                        "password_hash": password_hash,
+                        "role": "owner",
+                        "is_active": True,
+                        "timezone": tz,
+                        "base_currency": target_ccy,
+                        "updated_at": now,
+                    }
+                },
+            )
+            await _revoke_user_sessions(db, existing_owner["_id"])
+            await record_audit_event(
+                db,
+                user_id=existing_owner["_id"],
+                action="auth.bootstrap_owner_reset",
+                resource_type="user",
+                resource_id=str(existing_owner["_id"]),
+                metadata={"email": target_email},
+            )
+            logger.warning(
+                "Reset owner credentials and revoked existing sessions via BOOTSTRAP_OWNER_RESET",
+                email=target_email,
+            )
+            return True
+
+        matching_owner = await db["users"].find_one({"email": target_email, "role": "owner"})
+        if matching_owner is None:
+            logger.info(
+                "Skipping BOOTSTRAP_OWNER_* sync because no owner matches BOOTSTRAP_OWNER_EMAIL "
+                "and BOOTSTRAP_OWNER_RESET is false",
+                email=target_email,
+            )
             return False
-        existing_owner = await db["users"].find_one({"role": "owner"})
-        if existing_owner is None:
-            existing_owner = await db["users"].find_one({})
-        if existing_owner is None:
+
+        if verify_password(matching_owner["password_hash"], raw_password):
             return False
+
+        password_hash = hash_password(raw_password)
         await db["users"].update_one(
-            {"_id": existing_owner["_id"]},
+            {"_id": matching_owner["_id"]},
             {
                 "$set": {
-                    "email": target_email,
                     "password_hash": password_hash,
-                    "role": "owner",
                     "is_active": True,
-                    "timezone": tz,
-                    "base_currency": target_ccy,
                     "updated_at": now,
                 }
             },
         )
-        existing_sessions = (
-            await db["auth_sessions"]
-            .find({"user_id": existing_owner["_id"]})
-            .to_list(length=500)
+        await _revoke_user_sessions(db, matching_owner["_id"])
+        await record_audit_event(
+            db,
+            user_id=matching_owner["_id"],
+            action="auth.bootstrap_password_synced",
+            resource_type="user",
+            resource_id=str(matching_owner["_id"]),
+            metadata={"email": target_email},
         )
-        for sess in existing_sessions:
-            await db["auth_sessions"].delete_one({"_id": sess["_id"]})
         logger.warning(
-            "Reset owner credentials and revoked existing sessions via BOOTSTRAP_OWNER_RESET",
+            "Updated owner password from BOOTSTRAP_OWNER_PASSWORD and revoked existing sessions",
             email=target_email,
         )
         return True
 
+    password_hash = hash_password(raw_password)
     doc = {
         "email": target_email,
         "display_name": "Owner",

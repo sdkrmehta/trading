@@ -21,8 +21,8 @@ _PASSWORD_HASHER = PasswordHasher(
     salt_len=16,
 )
 
-# Precomputed valid Argon2id hash used for constant-time dummy verification when email is unknown.
-_DUMMY_PASSWORD_HASH = _PASSWORD_HASHER.hash("timing-attack-mitigation-dummy-secret")
+# Precomputed valid Argon2id hash generated randomly per process for constant-time dummy checks.
+_DUMMY_PASSWORD_HASH = _PASSWORD_HASHER.hash(secrets.token_urlsafe(32))
 
 
 def hash_password(password: str) -> str:

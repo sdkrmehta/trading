@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 from bson import ObjectId
+from cryptography.fernet import Fernet
 from httpx import ASGITransport, AsyncClient
 from pymongo import DESCENDING, IndexModel
 from pymongo.errors import DuplicateKeyError
@@ -324,7 +325,7 @@ def make_test_settings(**overrides: Any) -> Settings:
     defaults: dict[str, Any] = {
         "app_env": "development",
         "session_secret": "test-session-secret-minimum-32-chars-long",
-        "credentials_encryption_key": "bG9jYWwtZGV2LWZlcm5ldC1rZXktMzItYnl0ZXMtMDA=",
+        "credentials_encryption_key": Fernet.generate_key().decode("utf-8"),
         "allowed_origins": "http://localhost:3000,http://testserver",
         "auth_rate_limit_max_attempts": 5,
         "auth_rate_limit_window_seconds": 300,

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import secrets
 from functools import lru_cache
 from typing import Literal
 from urllib.parse import urlparse
@@ -14,8 +16,24 @@ from app.core.cron import CronSchedule
 AppEnvironment = Literal["development", "staging", "production"]
 LogFormat = Literal["json", "console"]
 
-_DEV_FERNET_KEY = "bG9jYWwtZGV2LWZlcm5ldC1rZXktMzItYnl0ZXMtMDA="
 _MONGODB_PLACEHOLDER_MARKERS = ("<db_user>", "<db_password>", "<cluster>", "replace-with")
+
+
+def _generate_dev_session_secret() -> SecretStr:
+    return SecretStr(secrets.token_urlsafe(48))
+
+
+def _generate_dev_fernet_key() -> SecretStr:
+    return SecretStr(Fernet.generate_key().decode("utf-8"))
+
+
+def _is_insecure_dev_fernet_key(key_str: str) -> bool:
+    """Detect static dev/template Fernet keys without embedding key material literals."""
+    try:
+        raw_bytes = base64.urlsafe_b64decode(key_str.encode("utf-8"))
+    except Exception:
+        return False
+    return raw_bytes == b"local-dev-fernet-key-32-bytes-00"
 
 
 def parse_fernet_keys(raw_value: str) -> list[str]:
@@ -75,12 +93,8 @@ class Settings(BaseSettings):
     render_external_hostname: str | None = None
 
     # Security & Auth
-    session_secret: SecretStr = Field(
-        default=SecretStr("dev-only-insecure-session-secret-change-me-32chars"),
-    )
-    credentials_encryption_key: SecretStr = Field(
-        default=SecretStr(_DEV_FERNET_KEY),
-    )
+    session_secret: SecretStr = Field(default_factory=_generate_dev_session_secret)
+    credentials_encryption_key: SecretStr = Field(default_factory=_generate_dev_fernet_key)
     session_cookie_name: str = "tj_session"
     session_ttl_hours: int = Field(default=168, ge=1, le=720)
     cookie_secure: bool | None = None
@@ -251,10 +265,16 @@ class Settings(BaseSettings):
     def validate_environment_guards(self) -> Settings:
         # Allow dev-placeholder in local development without breaking fresh .env copies,
         # while enforcing valid Fernet keys in staging/production and explicit keys.
+        session_val = self.session_secret.get_secret_value().strip()
+        if self.app_env == "development" and (
+            not session_val or "replace-with" in session_val or "dev-only" in session_val
+        ):
+            self.session_secret = _generate_dev_session_secret()
+
         enc_key = self.credentials_encryption_key.get_secret_value().strip()
-        if self.app_env == "development" and enc_key.startswith("replace-with"):
-            enc_key = _DEV_FERNET_KEY
-            self.credentials_encryption_key = SecretStr(enc_key)
+        if self.app_env == "development" and (not enc_key or enc_key.startswith("replace-with")):
+            self.credentials_encryption_key = _generate_dev_fernet_key()
+            enc_key = self.credentials_encryption_key.get_secret_value()
 
         parsed_keys = parse_fernet_keys(enc_key)
         primary_enc_key = parsed_keys[0]
@@ -349,7 +369,7 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "SESSION_SECRET must be a strong >=32 char secret in staging/production"
                 )
-            if primary_enc_key == _DEV_FERNET_KEY:
+            if _is_insecure_dev_fernet_key(primary_enc_key):
                 raise ValueError(
                     "CREDENTIALS_ENCRYPTION_KEY must not use dev placeholder in staging/production"
                 )

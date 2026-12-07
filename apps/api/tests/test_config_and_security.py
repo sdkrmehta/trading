@@ -66,7 +66,7 @@ def test_decimal_utils_preserve_exact_precision_and_reject_floats() -> None:
 
 
 def test_secret_box_round_trip_and_masking() -> None:
-    box = SecretBox("bG9jYWwtZGV2LWZlcm5ldC1rZXktMzItYnl0ZXMtMDA=")
+    box = SecretBox(Fernet.generate_key().decode("utf-8"))
     plaintext = "exn_private_ed25519_key_material_9988"
     encrypted = box.encrypt_secret(plaintext)
     assert encrypted != plaintext
