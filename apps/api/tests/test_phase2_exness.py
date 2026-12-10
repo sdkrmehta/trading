@@ -540,3 +540,352 @@ async def test_exness_env_vars_mode_updates_live_status_and_syncs() -> None:
         test_res = await client.post(f"/api/v1/connectors/exness/{body['account_id']}/test")
         assert test_res.status_code == 200
         assert test_res.json()["account_currency"] == "USC"
+
+
+@pytest.mark.asyncio
+async def test_exness_standard_cent_usc_recovery_fees_pagination_and_full_sync() -> None:
+    """Verify Standard Cent USC currency FX, suffixes, dict fees, recovery, and full_sync."""
+    from decimal import Decimal
+
+    from bson import ObjectId
+
+    from app.services.fx_service import FxRateResolver
+    from app.services.ledger_engine import reconstruct_roundtrips
+
+    full_sync_calls = {"count": 0}
+    deal_calls = {"count": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/v1/trading/access-point":
+            return httpx.Response(
+                200,
+                json={"account_id": "22000015604", "access_point": "https://ap-live.exness.com"},
+            )
+        if path == "/v1/configuration/accounts/22000015604/account":
+            return httpx.Response(
+                200,
+                json={
+                    "account_id": "22000015604",
+                    "settings": {"currency": "USC", "accounting_mode": "hedging"},
+                },
+            )
+        if path == "/v1/configuration/accounts/22000015604/limits":
+            return httpx.Response(
+                200,
+                json={
+                    "limits": {
+                        "rest": {
+                            "methods": [
+                                {
+                                    "api_operation_id": "getDealsHistory",
+                                    "limits": {
+                                        "history_age_days": 90,
+                                        "history_range_days": 30,
+                                        "max_items_per_request": 200,
+                                    },
+                                }
+                            ]
+                        }
+                    }
+                },
+            )
+        if path == "/v1/trading/accounts/22000015604/snapshot":
+            # Broker reports cent suffix XAUUSDc open 0.02 lots -> matches canonical XAUUSD
+            return httpx.Response(
+                200,
+                json={"positions": [{"instrument": "XAUUSDc", "volume": "0.02"}]},
+            )
+        if path == "/v1/history/accounts/22000015604/deals":
+            deal_calls["count"] += 1
+            cursor_val = request.url.params.get("cursor")
+            if cursor_val == "repeat-cursor":
+                # Guard against infinite loop if broker echoes the same cursor
+                return httpx.Response(
+                    200,
+                    json={"items": [], "next_cursor": "repeat-cursor", "has_more": True},
+                )
+            to_raw = request.url.params.get("to")
+            to_dt = (
+                datetime.fromisoformat(to_raw.replace("Z", "+00:00"))
+                if to_raw
+                else datetime.now(UTC)
+            )
+            if abs((datetime.now(UTC) - to_dt).total_seconds()) < 180:
+                if full_sync_calls["count"] == 0:
+                    return httpx.Response(
+                        200,
+                        json={
+                            "items": [
+                                {
+                                    "event_time": "2026-12-07T08:00:00+00:00",
+                                    "deal": {
+                                        "deal_id": "USC-CASH-1",
+                                        "type": "DEAL_TYPE_BALANCE",
+                                        "profit": {"amount": "2000.00", "currency": "USC"},
+                                        "create_time": "2026-12-07T08:00:00+00:00",
+                                        "comment": "Cent deposit",
+                                    },
+                                },
+                                {
+                                    "event_time": "2026-12-07T09:00:00+00:00",
+                                    "deal": {
+                                        "deal_id": "USC-OPEN-1",
+                                        "position_id": "POS-77",
+                                        "instrument": "EURUSDc",
+                                        "type": "sell",
+                                        "direction": "in",
+                                        "volume": "0.10",
+                                        "price": "1.08500",
+                                        "commission": {"amount": "-4.50", "currency": "USC"},
+                                        "swap": "0",
+                                        "profit": {"amount": "0.00", "currency": "USC"},
+                                        "create_time": "2026-12-07T09:00:00+00:00",
+                                    },
+                                },
+                                {
+                                    "event_time": "2026-12-07T10:00:00+00:00",
+                                    "deal": {
+                                        "deal_id": "USC-CLOSE-1",
+                                        "position_id": "POS-77",
+                                        "instrument": "EURUSDc",
+                                        "type": "buy",
+                                        "direction": "out",
+                                        "volume": "0.10",
+                                        "price": "1.08000",
+                                        "commission": {"amount": "-1.50", "currency": "USC"},
+                                        "swap": {"amount": "-0.50", "currency": "USC"},
+                                        "fee": {"amount": "-0.25", "currency": "USC"},
+                                        "profit": {"amount": "500.00", "currency": "USC"},
+                                        "create_time": "2026-12-07T10:00:00+00:00",
+                                    },
+                                },
+                                {
+                                    "event_time": "2026-12-07T11:00:00+00:00",
+                                    "deal": {
+                                        "deal_id": "USC-OPEN-XAU",
+                                        "position_id": "POS-88",
+                                        "instrument": "XAUUSDc",
+                                        "type": "open",
+                                        "direction": "buy",
+                                        "volume": "0.02",
+                                        "price": "2650.00",
+                                        "profit": {"amount": "0.00", "currency": "USC"},
+                                        "create_time": "2026-12-07T11:00:00+00:00",
+                                    },
+                                },
+                            ],
+                            "has_more": False,
+                        },
+                    )
+                # Full resync pass corrects USC-CLOSE-1 profit to 520.00 USC
+                return httpx.Response(
+                    200,
+                    json={
+                        "items": [
+                            {
+                                "event_time": "2026-12-07T10:00:00+00:00",
+                                "deal": {
+                                    "deal_id": "USC-CLOSE-1",
+                                    "position_id": "POS-77",
+                                    "instrument": "EURUSDc",
+                                    "type": "buy",
+                                    "direction": "out",
+                                    "volume": "0.10",
+                                    "price": "1.08000",
+                                    "commission": {"amount": "-1.50", "currency": "USC"},
+                                    "swap": {"amount": "-0.50", "currency": "USC"},
+                                    "fee": {"amount": "-0.25", "currency": "USC"},
+                                    "profit": {"amount": "520.00", "currency": "USC"},
+                                    "create_time": "2026-12-07T10:00:00+00:00",
+                                },
+                            }
+                        ],
+                        "has_more": False,
+                    },
+                )
+            return httpx.Response(200, json={"items": [], "has_more": False})
+        if path == "/v1/history/accounts/22000015604/orders":
+            return httpx.Response(200, json={"items": [], "has_more": False})
+        return httpx.Response(404, json={"message": f"unexpected path {path}"})
+
+    # Verify deterministic USC peg in FxRateResolver & same-second out-before-in hedging sort
+    fx = FxRateResolver([])
+    rate_usc_to_usd, src_u2d, _ = fx.resolve_rate(
+        from_currency="USC", to_currency="USD", at_utc=datetime.now(UTC)
+    )
+    assert rate_usc_to_usd == Decimal("0.01")
+    assert src_u2d == "fixed_cent_peg"
+    rate_usd_to_usc, _, _ = fx.resolve_rate(
+        from_currency="USD", to_currency="USC", at_utc=datetime.now(UTC)
+    )
+    assert rate_usd_to_usc == Decimal("100.00000000")
+
+    same_dt = datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC)
+    # Place exit with lexicographically smaller ObjectId before entry at same timestamp
+    oid_exit = ObjectId("000000000000000000000001")
+    oid_entry = ObjectId("ffffffffffffffffffffffff")
+    same_sec_rts = reconstruct_roundtrips(
+        [
+            {
+                "_id": oid_exit,
+                "side": "sell",
+                "deal_entry_type": "out",
+                "qty": Decimal("0.1"),
+                "price": Decimal("1.105"),
+                "commission": Decimal("0"),
+                "swap": Decimal("0"),
+                "other_fees": Decimal("0"),
+                "taxes": Decimal("0"),
+                "broker_reported_pnl": Decimal("50"),
+                "event_time": same_dt,
+                "position_key": "exness:same-sec",
+            },
+            {
+                "_id": oid_entry,
+                "side": "buy",
+                "deal_entry_type": "in",
+                "qty": Decimal("0.1"),
+                "price": Decimal("1.100"),
+                "commission": Decimal("0"),
+                "swap": Decimal("0"),
+                "other_fees": Decimal("0"),
+                "taxes": Decimal("0"),
+                "broker_reported_pnl": Decimal("0"),
+                "event_time": same_dt,
+                "position_key": "exness:same-sec",
+            },
+        ],
+        contract_size=Decimal("1000"),
+        accounting_mode="hedging",
+    )
+    assert len(same_sec_rts) == 1
+    assert same_sec_rts[0].direction == "long"
+    assert same_sec_rts[0].status == "closed"
+
+    async with create_test_client(
+        exness_api_key="exnsk-usc-test-9900",
+        exness_private_key=_FIXED_SEED_HEX,
+    ) as (client, mongo, _settings):
+        app = client._transport.app  # type: ignore[attr-defined]
+        app.state.exness_transport_factory = lambda: httpx.MockTransport(handler)
+
+        await client.post(
+            "/api/v1/auth/setup",
+            json={"email": "usc@example.com", "password": "UscPassword123!"},
+        )
+        conn_res = await client.post(
+            "/api/v1/connectors/exness/connect",
+            json={
+                "account_name": "Exness Cent",
+                "external_account_id": "22000015604",
+                "access_point_url": "https://api.exness-api.com",
+                "credential_mode": "env_vars",
+                "read_only_confirmed": True,
+            },
+        )
+        assert conn_res.status_code == 200
+        acct_id = conn_res.json()["account_id"]
+
+        # Pre-seed an unmaterialized raw_broker_events deal (simulating prior skipped EURUSDc)
+        acct_doc = await mongo.db["broker_accounts"].find_one({"_id": ObjectId(acct_id)})
+        assert acct_doc is not None
+        await mongo.db["raw_broker_events"].insert_one(
+            {
+                "user_id": acct_doc["user_id"],
+                "account_id": acct_doc["_id"],
+                "source_id": "exness_deal:USC-RECOVER-1",
+                "source_type": "exness_deal",
+                "event_time": datetime(2026, 12, 6, 10, 0, tzinfo=UTC),
+                "payload_hash": "priorhash",
+                "raw_payload": {
+                    "event_time": "2026-12-06T10:00:00+00:00",
+                    "deal": {
+                        "deal_id": "USC-RECOVER-1",
+                        "position_id": "POS-OLD",
+                        "instrument": "GBPUSDc",
+                        "type": "open",
+                        "direction": "buy",
+                        "volume": "0.10",
+                        "price": "1.2500",
+                        "profit": {"amount": "0.00", "currency": "USC"},
+                        "create_time": "2026-12-06T10:00:00+00:00",
+                    },
+                },
+                "created_at": datetime.now(UTC),
+            }
+        )
+        await mongo.db["raw_broker_events"].insert_one(
+            {
+                "user_id": acct_doc["user_id"],
+                "account_id": acct_doc["_id"],
+                "source_id": "exness_deal:USC-RECOVER-2",
+                "source_type": "exness_deal",
+                "event_time": datetime(2026, 12, 6, 11, 0, tzinfo=UTC),
+                "payload_hash": "priorhash2",
+                "raw_payload": {
+                    "event_time": "2026-12-06T11:00:00+00:00",
+                    "deal": {
+                        "deal_id": "USC-RECOVER-2",
+                        "position_id": "POS-OLD",
+                        "instrument": "GBPUSDc",
+                        "type": "close",
+                        "direction": "sell",
+                        "volume": "0.10",
+                        "price": "1.2550",
+                        "commission": {"amount": "-1.00", "currency": "USC"},
+                        "profit": {"amount": "50.00", "currency": "USC"},
+                        "create_time": "2026-12-06T11:00:00+00:00",
+                    },
+                },
+                "created_at": datetime.now(UTC),
+            }
+        )
+
+        # Also simulate an echoed/repeated saved cursor that should drain then run windows cleanly
+        await mongo.db["broker_accounts"].update_one(
+            {"_id": acct_doc["_id"]},
+            {"$set": {"last_cursor": "repeat-cursor"}},
+        )
+
+        sync1 = (await client.post(f"/api/v1/connectors/exness/{acct_id}/sync")).json()
+        assert sync1["status"] == "succeeded"
+        # 2 recovered GBPUSDc + 3 live trade deals = 5 executions; 1 cash deposit
+        assert sync1["executions_imported"] == 5
+        assert sync1["cash_imported"] == 1
+        # XAUUSDc snapshot matches canonical XAUUSD without false mismatch warning
+        assert not any("XAUUSD" in w for w in sync1["reconciliation_warnings"])
+
+        # Check closed EURUSD short trade parsed direction="out" + dict fees accurately
+        trades = (await client.get("/api/v1/trades", params={"symbol": "EURUSD"})).json()["items"]
+        assert len(trades) == 1
+        eur_trade = trades[0]
+        assert eur_trade["direction"] == "short"
+        assert eur_trade["status"] == "closed"
+        assert eur_trade["currency"] == "USC"
+        assert Decimal(eur_trade["gross_pnl"]) == Decimal("500")
+        assert Decimal(eur_trade["commission"]) == Decimal("6")
+        assert Decimal(eur_trade["swap_financing"]) == Decimal("0.5")
+        assert Decimal(eur_trade["other_fees"]) == Decimal("0.25")
+        assert Decimal(eur_trade["net_pnl"]) == Decimal("493.25")
+
+        # Analytics normalized to USD must convert USC via 0.01 with zero missing FX pairs
+        ov_usd = (
+            await client.get(
+                "/api/v1/analytics/overview", params={"reporting_currency": "USD"}
+            )
+        ).json()
+        assert ov_usd["assumptions"]["fx_missing_pairs"] == []
+        # Closed trades: 493.25 USC (EURUSD) + 49.00 USC (GBPUSD) = 542.25 USC = 5.4225 USD
+        assert Decimal(ov_usd["kpis"]["net_pnl"]) == Decimal("5.4225")
+
+        # Full resync repairs updated deal profit (500 -> 520 USC) cleanly
+        full_sync_calls["count"] = 1
+        sync2 = (
+            await client.post(f"/api/v1/connectors/exness/{acct_id}/sync?full_sync=true")
+        ).json()
+        assert sync2["status"] == "succeeded"
+        repaired_res = await client.get("/api/v1/trades", params={"symbol": "EURUSD"})
+        repaired = repaired_res.json()["items"][0]
+        assert Decimal(repaired["gross_pnl"]) == Decimal("520")
+        assert Decimal(repaired["net_pnl"]) == Decimal("513.25")

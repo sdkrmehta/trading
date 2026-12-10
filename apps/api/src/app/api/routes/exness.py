@@ -4,7 +4,7 @@ from collections.abc import Callable
 from typing import Any
 
 import httpx
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Query, Request
 
 from app.api.deps import (
     AuthenticatedPrincipal,
@@ -102,6 +102,7 @@ async def post_test_exness(
 async def post_sync_exness(
     account_id: str,
     request: Request,
+    full_sync: bool = Query(default=False),
     principal: AuthenticatedPrincipal = Depends(get_current_principal),
     settings: Settings = Depends(get_app_settings),
     db: Any = Depends(get_db),
@@ -111,6 +112,7 @@ async def post_sync_exness(
         settings,
         user_id=principal.user_id,
         account_id=account_id,
+        full_sync=full_sync,
         request_id=get_request_id(request),
         ip_hash=get_client_ip_hash(request, settings),
         transport_factory=_get_transport_factory(request),

@@ -152,6 +152,7 @@ class ExnessAccountInfo:
 class ExnessAccountLimits:
     history_age_days: int = 90
     history_range_days: int = 30
+    max_deals_per_request: int = 200
     max_candles_per_request: int = 500
 
 
@@ -356,6 +357,7 @@ class ExnessReadOnlyClient:
 
         history_age_days = 90
         history_range_days = 30
+        max_deals_per_request = 200
         max_candles = 500
         for method in methods:
             if not isinstance(method, dict):
@@ -370,6 +372,11 @@ class ExnessReadOnlyClient:
                     history_age_days = max(1, int(op_limits["history_age_days"]))
                 if op_limits.get("history_range_days") is not None:
                     history_range_days = max(1, int(op_limits["history_range_days"]))
+                raw_max_deals = (
+                    op_limits.get("max_items_per_request") or op_limits.get("max_limit")
+                )
+                if raw_max_deals is not None:
+                    max_deals_per_request = min(200, max(1, int(raw_max_deals)))
             elif (
                 (op_id == "getCandleHistory" or op_path.endswith("/candles"))
                 and op_limits.get("max_candles_per_request") is not None
@@ -379,6 +386,7 @@ class ExnessReadOnlyClient:
         return ExnessAccountLimits(
             history_age_days=history_age_days,
             history_range_days=history_range_days,
+            max_deals_per_request=max_deals_per_request,
             max_candles_per_request=max_candles,
         )
 
@@ -399,7 +407,7 @@ class ExnessReadOnlyClient:
             or payload.get("currency")
             or "USD"
         )
-        currency = str(raw_currency).upper()[:3]
+        currency = str(raw_currency).strip().upper()[:3] or "USD"
 
         raw_mode = str(
             settings_block.get("accounting_mode")
@@ -447,7 +455,7 @@ class ExnessReadOnlyClient:
             history_max_days=limits_info.history_age_days,
             history_range_days=limits_info.history_range_days,
             max_candles_per_request=limits_info.max_candles_per_request,
-            max_deals_per_request=200,
+            max_deals_per_request=limits_info.max_deals_per_request,
             trade_mode=str(trade_mode_raw) if trade_mode_raw is not None else None,
             account_status=str(account_status_raw) if account_status_raw is not None else None,
         )
@@ -476,9 +484,24 @@ class ExnessReadOnlyClient:
 
         data = await self._signed_get(external_account_id, path, params=params)
         items = list(data.get("items") or data.get(legacy_key) or [])
-        next_cursor = data.get("next_cursor") or data.get("cursor")
+        raw_pag = data.get("pagination")
+        pagination_block = raw_pag if isinstance(raw_pag, dict) else {}
+        next_cursor = (
+            data.get("next_cursor")
+            or data.get("cursor")
+            or pagination_block.get("next_cursor")
+            or pagination_block.get("cursor")
+        )
         cursor_str = str(next_cursor) if next_cursor else None
-        has_more = bool(data.get("has_more")) if "has_more" in data else bool(cursor_str)
+        has_more = (
+            bool(data.get("has_more"))
+            if "has_more" in data
+            else (
+                bool(pagination_block.get("has_more"))
+                if "has_more" in pagination_block
+                else bool(cursor_str)
+            )
+        )
         return ExnessPagedResult(
             items=items,
             next_cursor=cursor_str,

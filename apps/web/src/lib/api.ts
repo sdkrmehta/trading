@@ -686,8 +686,12 @@ export function testExnessAccount(accountId: string): Promise<ExnessConnectionTe
   });
 }
 
-export function syncExnessAccount(accountId: string): Promise<SyncJob> {
-  return requestJson<SyncJob>(`/connectors/exness/${accountId}/sync`, {
+export function syncExnessAccount(
+  accountId: string,
+  options?: { fullSync?: boolean }
+): Promise<SyncJob> {
+  const qs = options?.fullSync ? "?full_sync=true" : "";
+  return requestJson<SyncJob>(`/connectors/exness/${accountId}/sync${qs}`, {
     method: "POST",
   });
 }

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -9,7 +10,7 @@ from typing import Any, Literal
 
 from bson import ObjectId
 
-from app.core.decimal_utils import decimal_to_str, to_decimal, to_decimal128
+from app.core.decimal_utils import decimal_to_str, to_decimal128
 from app.models.imports import (
     DecimalFormat,
     ImportBatchPublic,
@@ -37,9 +38,94 @@ from app.services.import_parser import (
 from app.services.trade_service import (
     build_reconstructed_roundtrip_doc,
     cleanup_removed_trade_references,
+    effective_contract_size_for_account,
     reconstruct_for_instrument,
     refresh_strategy_groups_for_trades,
 )
+
+_BROKER_DOTTED_SUFFIXES: tuple[str, ...] = (
+    ".CENT",
+    ".MICRO",
+    ".ZERO",
+    ".MINI",
+    ".RAW",
+    ".PRO",
+    ".ECN",
+    ".STD",
+    ".SML",
+    "_RAW",
+    "_PRO",
+    "_ECN",
+    ".M",
+    ".C",
+    ".R",
+    ".Z",
+    ".I",
+    ".E",
+    ".A",
+    ".B",
+    "_M",
+    "_C",
+)
+_BROKER_TRAILING_CHARS: tuple[str, ...] = ("#", "!", "C", "M", "R", "Z", "E", "I")
+_BROKER_SYMBOL_SYNONYMS: dict[str, str] = {
+    "GOLD": "XAUUSD",
+    "SILVER": "XAGUSD",
+    "US100": "USTEC",
+    "NAS100": "USTEC",
+    "NDX100": "USTEC",
+    "SPX500": "US500",
+    "SP500": "US500",
+    "US500USD": "US500",
+    "DJ30": "US30",
+    "WS30": "US30",
+    "XTIUSD": "USOIL",
+    "WTI": "USOIL",
+    "XBRUSD": "UKOIL",
+    "BRENT": "UKOIL",
+    "DE40": "GER40",
+    "DAX40": "GER40",
+}
+
+
+def resolve_symbol_from_lookup(
+    symbol_raw: str,
+    symbol_lookup: Mapping[str, dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Resolve exact symbol or strip common Exness/MT5 broker suffixes and separators."""
+    sym = symbol_raw.strip().upper()
+    if not sym:
+        return None
+    exact = symbol_lookup.get(sym)
+    if exact is not None:
+        return exact
+
+    candidates: list[str] = [sym]
+    stripped = sym
+    for sfx in _BROKER_DOTTED_SUFFIXES:
+        if stripped.endswith(sfx) and len(stripped) > len(sfx) + 3:
+            candidates.append(stripped[: -len(sfx)])
+
+    for ch in _BROKER_TRAILING_CHARS:
+        # Strip single-letter broker suffixes only on >=5 char roots (e.g., EURUSDc, US30m)
+        if sym.endswith(ch) and len(sym) >= 5:
+            candidates.append(sym[:-1])
+
+    expanded: list[str] = []
+    for cand in candidates:
+        expanded.append(cand)
+        compact = cand.replace("/", "").replace("-", "").replace("_", "")
+        if compact != cand:
+            expanded.append(compact)
+        syn = _BROKER_SYMBOL_SYNONYMS.get(cand) or _BROKER_SYMBOL_SYNONYMS.get(compact)
+        if syn:
+            expanded.append(syn)
+
+    for cand in expanded:
+        hit = symbol_lookup.get(cand)
+        if hit is not None:
+            return hit
+    return None
 
 
 @dataclass(slots=True)
@@ -212,7 +298,7 @@ async def _evaluate_import(
                 sym_raw = str(_cell(row, mapping, "symbol") or "").strip().upper()
                 if not sym_raw:
                     raise ValueError("Missing symbol")
-                if sym_raw not in symbol_lookup:
+                if resolve_symbol_from_lookup(sym_raw, symbol_lookup) is None:
                     unknown_symbols_set.add(sym_raw)
                     unknown_symbol_rows += 1
                     previews.append(
@@ -449,7 +535,7 @@ async def _evaluate_import(
             sym_raw = str(_cell(row, mapping, "symbol") or "").strip().upper()
             if not sym_raw:
                 raise ValueError("Missing symbol")
-            if sym_raw not in symbol_lookup:
+            if resolve_symbol_from_lookup(sym_raw, symbol_lookup) is None:
                 unknown_symbols_set.add(sym_raw)
                 unknown_symbol_rows += 1
                 previews.append(
@@ -747,7 +833,7 @@ async def _reconstruct_csv_roundtrips_for_instrument(
         await cleanup_removed_trade_references(db, user_id=user_id, trade_ids=old_ids, now=now)
         return 0
 
-    contract_size = to_decimal(instrument["contract_size"])
+    contract_size = effective_contract_size_for_account(instrument, account)
     reconstructed, q_rate = await reconstruct_for_instrument(
         db,
         user_id=user_id,
@@ -858,7 +944,12 @@ async def commit_import(
     affected_instruments: dict[ObjectId, dict[str, Any]] = {}
 
     for ex in evaluated.valid_executions:
-        inst = symbol_lookup[ex.symbol]
+        inst = resolve_symbol_from_lookup(ex.symbol, symbol_lookup)
+        if inst is None:
+            raise DomainError(
+                f"Unknown instrument symbol during commit: {ex.symbol}",
+                status_code=400,
+            )
         affected_instruments[inst["_id"]] = inst
         raw_json = json.dumps(ex.raw_row, sort_keys=True)
         await db["raw_broker_events"].insert_one(

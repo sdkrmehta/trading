@@ -287,4 +287,119 @@ describe("ExnessConnectorPanel", () => {
       expect(screen.getByText(/Updated Exness account 22000015604/)).toBeInTheDocument();
     });
   });
+
+  it("triggers full_sync=true when clicking Full Resync", async () => {
+    const requestedUrls: string[] = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      requestedUrls.push(`${init?.method ?? "GET"} ${url}`);
+      if (url.endsWith("/connectors/exness") && !init?.method) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify([
+              {
+                account_id: "acct-usc",
+                account_name: "Exness Cent",
+                external_account_id: "22000015604",
+                access_point_url: "https://api.exness-api.com",
+                credential_mode: "env_vars",
+                api_key_masked: "env:****1234",
+                has_credentials: true,
+                read_only_scope: true,
+                accounting_mode: "hedging",
+                account_currency: "USC",
+                history_max_days: 90,
+                last_sync_at: "2026-12-08T02:01:00Z",
+                last_sync_status: "succeeded",
+                last_cursor: null,
+                history_coverage_warning: null,
+                reconciliation_warnings: [],
+              },
+            ]),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          )
+        );
+      }
+      if (url.includes("/connectors/exness/acct-usc/sync")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              id: "job-full",
+              account_id: "acct-usc",
+              connector: "exness",
+              status: "succeeded",
+              started_at: "2026-12-10T10:00:00Z",
+              completed_at: "2026-12-10T10:00:02Z",
+              cursor: null,
+              deals_fetched: 6,
+              orders_fetched: 4,
+              executions_imported: 4,
+              cash_imported: 1,
+              duplicates_skipped: 1,
+              reconstructed_trades: 2,
+              unknown_symbols: [],
+              reconciliation_warnings: [],
+              errors: [],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          )
+        );
+      }
+      if (url.endsWith("/connectors/exness/acct-usc/health")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              account: {
+                account_id: "acct-usc",
+                account_name: "Exness Cent",
+                external_account_id: "22000015604",
+                access_point_url: "https://api.exness-api.com",
+                credential_mode: "env_vars",
+                api_key_masked: "env:****1234",
+                has_credentials: true,
+                read_only_scope: true,
+                accounting_mode: "hedging",
+                account_currency: "USC",
+                history_max_days: 90,
+                last_sync_at: "2026-12-10T10:00:02Z",
+                last_sync_status: "succeeded",
+                last_cursor: null,
+                history_coverage_warning: null,
+                reconciliation_warnings: [],
+              },
+              recent_jobs: [],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          )
+        );
+      }
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            total_trades: 2,
+            complete_fees_pct: "100",
+            broker_linked_pct: "100",
+            unresolved_symbols: [],
+            unknown_timezone_accounts: 0,
+            duplicate_events_prevented: 1,
+            unclassified_trades: 0,
+            sync_failures_count: 0,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        )
+      );
+    });
+
+    render(<ExnessConnectorPanel />);
+    const fullBtn = await screen.findByRole("button", { name: "Full Resync" });
+    fireEvent.click(fullBtn);
+
+    await waitFor(() => {
+      expect(
+        requestedUrls.some((u) => u.includes("/connectors/exness/acct-usc/sync?full_sync=true"))
+      ).toBe(true);
+      expect(screen.getByText(/Sync succeeded: 4 executions, 1 cash movements/)).toBeInTheDocument();
+    });
+  });
 });

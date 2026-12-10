@@ -259,6 +259,20 @@ def _optional_decimal(doc: Mapping[str, Any] | None, key: str) -> Decimal | None
     return to_decimal(doc[key])
 
 
+def effective_contract_size_for_account(
+    instrument: Mapping[str, Any],
+    account: Mapping[str, Any],
+) -> Decimal:
+    """Scale standard global instrument lot size by 1/100 for US Cent ('USC') accounts."""
+    contract_size = to_decimal(instrument["contract_size"])
+    acct_ccy = str(account.get("account_currency") or "").strip().upper()
+    canonical = str(instrument.get("canonical_symbol") or "").strip().upper()
+    scope = str(instrument.get("scope") or "global").strip().lower()
+    if acct_ccy == "USC" and scope == "global" and not canonical.endswith("C"):
+        return contract_size / Decimal("100")
+    return contract_size
+
+
 async def reconstruct_for_instrument(
     db: Any,
     *,
@@ -288,7 +302,7 @@ async def reconstruct_for_instrument(
         default=datetime.now(UTC),
     )
     q_rate = _resolve_rate(latest_time)
-    contract_size = to_decimal(instrument["contract_size"])
+    contract_size = effective_contract_size_for_account(instrument, account)
     profit_mode = instrument.get("profit_calc_mode", "cfd")
     rts = reconstruct_roundtrips(
         executions,

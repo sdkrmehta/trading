@@ -131,12 +131,15 @@ export function ExnessConnectorPanel({ onSynced }: ExnessConnectorPanelProps) {
     }
   };
 
-  const handleSync = async (acctId: string) => {
+  const handleSync = async (acctId: string, fullSync = false) => {
     setError(null);
     setMessage(null);
     setBusyId(acctId);
     try {
-      const job = await syncExnessAccount(acctId);
+      const job = await syncExnessAccount(
+        acctId,
+        fullSync ? { fullSync: true } : undefined
+      );
       setMessage(
         `Sync ${job.status}: ${job.executions_imported} executions, ` +
           `${job.cash_imported} cash movements, ${job.reconstructed_trades} trades, ` +
@@ -345,6 +348,14 @@ export function ExnessConnectorPanel({ onSynced }: ExnessConnectorPanelProps) {
                         className="inline-flex items-center gap-1 rounded bg-accent px-2.5 py-1 text-[11px] font-medium text-white hover:opacity-90 disabled:opacity-40"
                       >
                         <RefreshCw className="h-3 w-3" /> Sync Now
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!acct.has_credentials || busyId === acct.account_id}
+                        onClick={() => void handleSync(acct.account_id, true)}
+                        className="rounded border border-border bg-surface px-2.5 py-1 text-[11px] hover:bg-elevated disabled:opacity-40"
+                      >
+                        Full Resync
                       </button>
                       <button
                         type="button"

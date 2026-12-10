@@ -143,8 +143,10 @@ class _ActiveNettingRoundTrip:
     last_quote_rate: Decimal | None = None
 
 
-def _execution_sort_key(ex: Mapping[str, Any]) -> tuple[datetime, str]:
-    return (ex["event_time"], str(ex["_id"]))
+def _execution_sort_key(ex: Mapping[str, Any]) -> tuple[datetime, int, str]:
+    entry_type = str(ex.get("deal_entry_type") or "in").lower()
+    entry_priority = 0 if entry_type in ("in", "inout") else 1
+    return (ex["event_time"], entry_priority, str(ex["_id"]))
 
 
 def _finalize_netting_roundtrip(
@@ -216,7 +218,9 @@ def _reconstruct_hedging(
 
     roundtrips: list[ReconstructedRoundTrip] = []
     for pos_key, fills in groups.items():
-        first_side = fills[0]["side"]
+        open_candidates = [f for f in fills if f.get("deal_entry_type", "in") == "in"]
+        anchor_fill = open_candidates[0] if open_candidates else fills[0]
+        first_side = anchor_fill["side"]
         direction: Literal["long", "short"] = "long" if first_side == "buy" else "short"
         open_side = "buy" if direction == "long" else "sell"
 

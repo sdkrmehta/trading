@@ -3,7 +3,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Literal
@@ -29,9 +29,11 @@ from app.models.exness import (
 from app.services.account_service import DomainError, get_user_account
 from app.services.audit_service import record_audit_event
 from app.services.import_parser import parse_datetime_cell
-from app.services.import_service import _load_symbol_lookup
+from app.services.import_service import _load_symbol_lookup, resolve_symbol_from_lookup
 from app.services.trade_service import (
     build_reconstructed_roundtrip_doc,
+    cleanup_removed_trade_references,
+    effective_contract_size_for_account,
     reconstruct_for_instrument,
     refresh_strategy_groups_for_trades,
 )
@@ -46,15 +48,76 @@ _CASH_DEAL_TYPES = {
     "charge": "fee_adjustment",
     "correction": "fee_adjustment",
     "agent_commission": "fee_adjustment",
+    "commission_daily": "fee_adjustment",
+    "commission_monthly": "fee_adjustment",
+    "commission_agent_daily": "fee_adjustment",
+    "commission_agent_monthly": "fee_adjustment",
     "swap_fee": "fee_adjustment",
     "admin_fee": "fee_adjustment",
     "null_compensation": "deposit",
     "exness_dollar": "deposit",
+    "bonus": "deposit",
+    "rebate": "deposit",
+    "transfer": "deposit",
+    "internal_transfer": "deposit",
+    "cash_in": "deposit",
+    "cash_out": "withdrawal",
 }
 
 _UNSUPPORTED_EXNESS_NOTE = (
     "Exness Trading API excludes stocks and indices for trading/market data; "
     "use CSV import for non-supported symbols."
+)
+
+_EXNESS_SIDE_ALIASES: dict[str, Literal["buy", "sell"]] = {
+    "buy": "buy",
+    "long": "buy",
+    "bid": "buy",
+    "0": "buy",
+    "sell": "sell",
+    "short": "sell",
+    "ask": "sell",
+    "1": "sell",
+}
+_EXNESS_ENTRY_ALIASES: dict[str, Literal["in", "out", "inout", "out_by"]] = {
+    "in": "in",
+    "open": "in",
+    "entry": "in",
+    "0": "in",
+    "out": "out",
+    "close": "out",
+    "exit": "out",
+    "close_by": "out_by",
+    "out_by": "out_by",
+    "outby": "out_by",
+    "inout": "inout",
+    "in_out": "inout",
+    "reverse": "inout",
+}
+_ALLOWED_TRADE_TYPES: frozenset[str] = frozenset(
+    {
+        "",
+        "buy",
+        "sell",
+        "long",
+        "short",
+        "0",
+        "1",
+        "open",
+        "close",
+        "in",
+        "out",
+        "inout",
+        "out_by",
+        "close_by",
+        "trade",
+        "market",
+        "limit",
+        "stop",
+        "sl",
+        "tp",
+        "stop_out",
+    }
 )
 
 
@@ -66,18 +129,76 @@ def _unwrap_history_item(raw_item: dict[str, Any], inner_key: str) -> tuple[dict
     return raw_item, raw_item.get("event_time")
 
 
-def _extract_profit_amount(raw_profit: Any, fallback: Any = None) -> Decimal | None:
-    """Parse Exness `ProfitAmount` (`{amount, currency}`) or bare numeric value."""
-    for candidate in (raw_profit, fallback):
-        if candidate is None:
+def _normalize_exness_token(raw: Any) -> str:
+    token = str(raw or "").strip().lower().replace("-", "_").replace(" ", "_")
+    for prefix in (
+        "deal_type_",
+        "deal_entry_",
+        "deal_direction_",
+        "order_type_",
+        "deal_",
+    ):
+        if token.startswith(prefix):
+            token = token[len(prefix) :]
+    return token
+
+
+def _extract_decimal_amount(
+    raw_val: Any,
+    fallback: Any = None,
+    *,
+    default: Decimal | None = None,
+) -> Decimal | None:
+    """Parse Exness scalar numeric/string or `{amount, currency}` dict into exact Decimal."""
+    for candidate in (raw_val, fallback):
+        if candidate is None or candidate == "":
             continue
         if isinstance(candidate, dict):
-            amount_val = candidate.get("amount")
-            if amount_val is not None:
-                return to_decimal(str(amount_val))
+            nested = (
+                candidate.get("amount")
+                if candidate.get("amount") is not None
+                else candidate.get("value")
+            )
+            if nested is not None and nested != "":
+                return to_decimal(str(nested))
             continue
         return to_decimal(str(candidate))
-    return None
+    return default
+
+
+def _extract_profit_amount(raw_profit: Any, fallback: Any = None) -> Decimal | None:
+    """Parse Exness `ProfitAmount` (`{amount, currency}`) or bare numeric value."""
+    return _extract_decimal_amount(raw_profit, fallback, default=None)
+
+
+def _parse_deal_side_and_entry(
+    deal: Mapping[str, Any],
+) -> tuple[Literal["buy", "sell"] | None, Literal["in", "out", "inout", "out_by"]]:
+    raw_type = _normalize_exness_token(
+        deal.get("type") or deal.get("deal_type") or deal.get("operation_type") or deal.get("side")
+    )
+    if raw_type not in _ALLOWED_TRADE_TYPES:
+        return None, "in"
+
+    raw_side = _normalize_exness_token(deal.get("side"))
+    raw_dir = _normalize_exness_token(deal.get("direction"))
+    raw_entry = _normalize_exness_token(deal.get("entry") or deal.get("deal_entry_type"))
+
+    exec_side = (
+        _EXNESS_SIDE_ALIASES.get(raw_side)
+        or _EXNESS_SIDE_ALIASES.get(raw_type)
+        or _EXNESS_SIDE_ALIASES.get(raw_dir)
+    )
+    if exec_side is None:
+        return None, "in"
+
+    entry_type: Literal["in", "out", "inout", "out_by"] = (
+        _EXNESS_ENTRY_ALIASES.get(raw_entry)
+        or _EXNESS_ENTRY_ALIASES.get(raw_dir)
+        or _EXNESS_ENTRY_ALIASES.get(raw_type)
+        or "in"
+    )
+    return exec_side, entry_type
 
 
 def _resolve_cash_movement_type(
@@ -85,8 +206,16 @@ def _resolve_cash_movement_type(
     amt_signed: Decimal,
 ) -> Literal["deposit", "withdrawal", "dividend", "fee_adjustment", "interest"]:
     """Map Exness cash deal type and sign to a ledger CashMovementType preserving sign."""
-    if raw_type in ("balance", "deposit", "withdrawal"):
-        if raw_type == "withdrawal" or amt_signed < 0:
+    if raw_type in (
+        "balance",
+        "deposit",
+        "withdrawal",
+        "cash_in",
+        "cash_out",
+        "transfer",
+        "internal_transfer",
+    ):
+        if raw_type in ("withdrawal", "cash_out") or amt_signed < 0:
             return "withdrawal"
         return "deposit"
     if amt_signed < 0:
@@ -95,7 +224,7 @@ def _resolve_cash_movement_type(
         return "dividend"
     if raw_type in ("interest", "swap_fee"):
         return "interest"
-    if raw_type in ("credit", "null_compensation", "exness_dollar"):
+    if raw_type in ("credit", "null_compensation", "exness_dollar", "bonus", "rebate"):
         return "deposit"
     if raw_type in ("admin_fee", "correction") and amt_signed > 0:
         return "deposit"
@@ -337,6 +466,7 @@ async def connect_exness_account(
             "encrypted_private_key": enc_priv_key,
             "api_key_masked": masked_key,
             "read_only_scope": True,
+            "last_cursor": None,
             "updated_at": now,
         }
         try:
@@ -520,12 +650,9 @@ async def _reconstruct_broker_roundtrips(
         }
     ).to_list(length=50000)
 
-    if not broker_execs:
-        return 0
-
     # Exness API history is bounded (e.g. 90 days): skip orphaned hedging close deals whose
     # opening deal predates the history window instead of failing the entire sync.
-    if account["accounting_mode"] == "hedging":
+    if broker_execs and account["accounting_mode"] == "hedging":
         groups_by_pk: dict[str, list[dict[str, Any]]] = {}
         for ex in broker_execs:
             pk = str(ex.get("position_key") or ex["_id"])
@@ -536,17 +663,6 @@ async def _reconstruct_broker_roundtrips(
             if any(f.get("deal_entry_type", "in") == "in" for f in fills)
             for ex in fills
         ]
-        if not broker_execs:
-            return 0
-
-    contract_size = to_decimal(instrument["contract_size"])
-    reconstructed, q_rate = await reconstruct_for_instrument(
-        db,
-        user_id=user_id,
-        account=account,
-        instrument=instrument,
-        executions=broker_execs,
-    )
 
     existing_broker_rts = await db["positions_roundtrips"].find(
         {
@@ -558,7 +674,9 @@ async def _reconstruct_broker_roundtrips(
     ).to_list(length=10000)
 
     preserved_by_key: dict[str, dict[str, Any]] = {}
+    old_ids: list[ObjectId] = []
     for old_rt in existing_broker_rts:
+        old_ids.append(old_rt["_id"])
         key = (
             f"pk:{old_rt['position_key']}"
             if old_rt.get("position_key")
@@ -568,6 +686,20 @@ async def _reconstruct_broker_roundtrips(
         await db["positions_roundtrips"].delete_one({"_id": old_rt["_id"], "user_id": user_id})
 
     now = datetime.now(UTC)
+    if not broker_execs:
+        if old_ids:
+            await cleanup_removed_trade_references(db, user_id=user_id, trade_ids=old_ids, now=now)
+        return 0
+
+    contract_size = effective_contract_size_for_account(instrument, account)
+    reconstructed, q_rate = await reconstruct_for_instrument(
+        db,
+        user_id=user_id,
+        account=account,
+        instrument=instrument,
+        executions=broker_execs,
+    )
+
     created_count = 0
     touched_ids: list[ObjectId] = []
     for rt in reconstructed:
@@ -591,10 +723,243 @@ async def _reconstruct_broker_roundtrips(
         await db["positions_roundtrips"].insert_one(rt_doc)
         touched_ids.append(rt_doc["_id"])
         created_count += 1
+    surviving_ids = set(touched_ids)
+    removed_ids = [oid for oid in old_ids if oid not in surviving_ids]
+    if removed_ids:
+        await cleanup_removed_trade_references(db, user_id=user_id, trade_ids=removed_ids, now=now)
     await refresh_strategy_groups_for_trades(
         db, user_id=user_id, trade_ids=touched_ids, now=now
     )
     return created_count
+
+
+async def _ensure_raw_broker_event(
+    db: Any,
+    *,
+    user_id: ObjectId,
+    account_id: ObjectId,
+    source_id: str,
+    event_time: datetime,
+    raw_item: dict[str, Any],
+) -> None:
+    """Persist or refresh raw broker event without blocking re-ingestion of unmaterialized deals."""
+    raw_payload = json.dumps(raw_item, sort_keys=True, default=str)
+    payload_hash = hashlib.sha256(raw_payload.encode("utf-8")).hexdigest()
+    try:
+        await db["raw_broker_events"].insert_one(
+            {
+                "user_id": user_id,
+                "account_id": account_id,
+                "source_id": source_id,
+                "source_type": "exness_deal",
+                "event_time": event_time,
+                "payload_hash": payload_hash,
+                "raw_payload": raw_item,
+                "created_at": datetime.now(UTC),
+            }
+        )
+    except DuplicateKeyError:
+        await db["raw_broker_events"].update_one(
+            {
+                "user_id": user_id,
+                "account_id": account_id,
+                "source_id": source_id,
+            },
+            {
+                "$set": {
+                    "event_time": event_time,
+                    "payload_hash": payload_hash,
+                    "raw_payload": raw_item,
+                }
+            },
+        )
+
+
+def _exec_needs_repair(existing: Mapping[str, Any], candidate: Mapping[str, Any]) -> bool:
+    """Detect if a previously ingested execution has stale/mis-parsed fields."""
+    if existing.get("instrument_id") != candidate.get("instrument_id"):
+        return True
+    for str_field in ("symbol", "side", "deal_entry_type", "currency", "position_key"):
+        if existing.get(str_field) != candidate.get(str_field):
+            return True
+    for dec_field in ("qty", "price", "commission", "swap", "other_fees", "broker_reported_pnl"):
+        old_val = existing.get(dec_field)
+        new_val = candidate.get(dec_field)
+        if (old_val is None) != (new_val is None):
+            return True
+        if (
+            old_val is not None
+            and new_val is not None
+            and to_decimal(old_val) != to_decimal(new_val)
+        ):
+            return True
+    return False
+
+
+async def _ingest_exness_deal_record(
+    db: Any,
+    *,
+    user_id: ObjectId,
+    acct: Mapping[str, Any],
+    account_currency: str,
+    raw_item: dict[str, Any],
+    symbol_lookup: Mapping[str, dict[str, Any]],
+    existing_exec_by_deal: dict[str, dict[str, Any]],
+    existing_cash_deal_ids: set[str],
+    affected_instruments: dict[ObjectId, dict[str, Any]],
+    unknown_symbols_set: set[str],
+    allow_repair: bool,
+    count_duplicate: bool,
+) -> tuple[int, int, int]:
+    """Normalize and materialize one Exness deal into cash_movements or executions.
+
+    Returns `(executions_imported_delta, cash_imported_delta, duplicates_skipped_delta)`.
+    """
+    deal, outer_event_time = _unwrap_history_item(raw_item, "deal")
+    deal_id = str(deal.get("deal_id") or deal.get("id") or deal.get("ticket") or "").strip()
+    if not deal_id:
+        return 0, 0, 0
+
+    raw_ts = (
+        deal.get("create_time")
+        or deal.get("time")
+        or deal.get("event_time")
+        or outer_event_time
+        or deal.get("executed_at")
+        or deal.get("update_time")
+    )
+    ev_time = parse_datetime_cell(raw_ts, "UTC")
+    source_id = f"exness_deal:{deal_id}"
+    await _ensure_raw_broker_event(
+        db,
+        user_id=user_id,
+        account_id=acct["_id"],
+        source_id=source_id,
+        event_time=ev_time,
+        raw_item=raw_item,
+    )
+
+    raw_type = _normalize_exness_token(
+        deal.get("type") or deal.get("deal_type") or deal.get("operation_type") or deal.get("side")
+    )
+    if raw_type in _CASH_DEAL_TYPES:
+        amt_signed = (
+            _extract_decimal_amount(
+                deal.get("profit"),
+                deal.get("amount") if deal.get("amount") is not None else deal.get("value"),
+                default=Decimal("0"),
+            )
+            or Decimal("0")
+        )
+        if amt_signed == 0:
+            return 0, 0, 0
+        if deal_id in existing_cash_deal_ids:
+            return 0, 0, (1 if count_duplicate else 0)
+        movement_type = _resolve_cash_movement_type(raw_type, amt_signed)
+        try:
+            await db["cash_movements"].insert_one(
+                {
+                    "user_id": user_id,
+                    "account_id": acct["_id"],
+                    "movement_type": movement_type,
+                    "amount": to_decimal128(abs(amt_signed)),
+                    "currency": account_currency,
+                    "event_time": ev_time,
+                    "provenance": "broker",
+                    "external_deal_id": deal_id,
+                    "source_fingerprint": f"exness_cash:{acct['_id']}:{deal_id}",
+                    "notes": str(deal.get("comment") or f"Exness {raw_type}"),
+                    "created_at": datetime.now(UTC),
+                }
+            )
+            existing_cash_deal_ids.add(deal_id)
+            return 0, 1, 0
+        except DuplicateKeyError:
+            existing_cash_deal_ids.add(deal_id)
+            return 0, 0, (1 if count_duplicate else 0)
+
+    exec_side, entry_type = _parse_deal_side_and_entry(deal)
+    if exec_side is None:
+        return 0, 0, 0
+
+    sym_raw = str(deal.get("instrument") or deal.get("symbol") or "").strip().upper()
+    if not sym_raw:
+        return 0, 0, 0
+    inst = resolve_symbol_from_lookup(sym_raw, symbol_lookup)
+    if inst is None:
+        unknown_symbols_set.add(sym_raw)
+        return 0, 0, 0
+
+    qty = (
+        _extract_decimal_amount(deal.get("volume"), deal.get("qty"), default=Decimal("0"))
+        or Decimal("0")
+    )
+    price = _extract_decimal_amount(deal.get("price"), default=Decimal("0")) or Decimal("0")
+    if qty <= 0 or price < 0:
+        return 0, 0, 0
+
+    # Exness/MT5 reports commission and swap as negative cash impacts when charged.
+    comm = -(_extract_decimal_amount(deal.get("commission"), default=Decimal("0")) or Decimal("0"))
+    swap = -(_extract_decimal_amount(deal.get("swap"), default=Decimal("0")) or Decimal("0"))
+    other = -(
+        _extract_decimal_amount(deal.get("fee"), deal.get("other_fees"), default=Decimal("0"))
+        or Decimal("0")
+    )
+    broker_pnl = _extract_profit_amount(deal.get("profit"))
+
+    pos_id = deal.get("position_id") or deal.get("position")
+    pos_key = f"exness:{pos_id}" if pos_id else None
+    order_id = str(deal.get("order_id") or deal.get("order") or "").strip() or None
+
+    candidate_fields: dict[str, Any] = {
+        "instrument_id": inst["_id"],
+        "symbol": inst["canonical_symbol"],
+        "side": exec_side,
+        "deal_entry_type": entry_type,
+        "qty": to_decimal128(qty),
+        "price": to_decimal128(price),
+        "commission": to_decimal128(comm),
+        "swap": to_decimal128(swap),
+        "other_fees": to_decimal128(other),
+        "taxes": to_decimal128("0"),
+        "broker_reported_pnl": (
+            to_decimal128(broker_pnl) if broker_pnl is not None else None
+        ),
+        "currency": account_currency,
+        "event_time": ev_time,
+        "external_order_id": order_id,
+        "position_key": pos_key,
+        "note": str(deal.get("comment") or ""),
+    }
+
+    existing_exec = existing_exec_by_deal.get(deal_id)
+    if existing_exec is not None:
+        if allow_repair and _exec_needs_repair(existing_exec, candidate_fields):
+            await db["executions"].update_one(
+                {"_id": existing_exec["_id"], "user_id": user_id},
+                {"$set": candidate_fields},
+            )
+            existing_exec.update(candidate_fields)
+            affected_instruments[inst["_id"]] = inst
+        return 0, 0, (1 if count_duplicate else 0)
+
+    exec_doc: dict[str, Any] = {
+        "_id": ObjectId(),
+        "user_id": user_id,
+        "account_id": acct["_id"],
+        "provenance": "broker",
+        "external_deal_id": deal_id,
+        "created_at": datetime.now(UTC),
+        **candidate_fields,
+    }
+    try:
+        await db["executions"].insert_one(exec_doc)
+        existing_exec_by_deal[deal_id] = exec_doc
+        affected_instruments[inst["_id"]] = inst
+        return 1, 0, 0
+    except DuplicateKeyError:
+        existing_exec_by_deal.setdefault(deal_id, exec_doc)
+        return 0, 0, (1 if count_duplicate else 0)
 
 
 async def sync_exness_account(
@@ -603,6 +968,7 @@ async def sync_exness_account(
     *,
     user_id: ObjectId,
     account_id: str,
+    full_sync: bool = False,
     request_id: str | None = None,
     ip_hash: str | None = None,
     transport_factory: Callable[[], httpx.AsyncBaseTransport] | None = None,
@@ -677,11 +1043,13 @@ async def sync_exness_account(
         from_bound = now - timedelta(days=history_days) + timedelta(minutes=2)
         if from_bound >= now:
             from_bound = now - timedelta(seconds=60)
+        query_end = now + timedelta(seconds=1)
         last_sync = acct.get("last_sync_at")
-        if last_sync is not None:
+        prior_failed = acct.get("last_sync_status") in ("failed", "rate_limited")
+        if last_sync is not None and not full_sync and not prior_failed:
             if last_sync.tzinfo is None:
                 last_sync = last_sync.replace(tzinfo=UTC)
-            from_time = max(from_bound, last_sync - timedelta(minutes=5))
+            from_time = max(from_bound, last_sync - timedelta(minutes=30))
             if from_time >= now:
                 from_time = max(from_bound, now - timedelta(seconds=60))
             history_warning: str | None = None
@@ -693,7 +1061,27 @@ async def sync_exness_account(
             )
 
         symbol_lookup = await _load_symbol_lookup(db, user_id=user_id)
-        saved_cursor: str | None = acct.get("last_cursor")
+        existing_execs = await db["executions"].find(
+            {"user_id": user_id, "account_id": acct["_id"]}
+        ).to_list(length=50000)
+        existing_exec_by_deal: dict[str, dict[str, Any]] = {
+            str(ex["external_deal_id"]): ex
+            for ex in existing_execs
+            if ex.get("external_deal_id")
+        }
+        existing_cash_docs = await db["cash_movements"].find(
+            {"user_id": user_id, "account_id": acct["_id"]}
+        ).to_list(length=50000)
+        existing_cash_deal_ids: set[str] = set()
+        cash_fp_prefix = f"exness_cash:{acct['_id']}:"
+        for cm in existing_cash_docs:
+            if cm.get("external_deal_id"):
+                existing_cash_deal_ids.add(str(cm["external_deal_id"]))
+            fp = str(cm.get("source_fingerprint") or "")
+            if fp.startswith(cash_fp_prefix):
+                existing_cash_deal_ids.add(fp[len(cash_fp_prefix) :])
+
+        saved_cursor: str | None = None if full_sync else acct.get("last_cursor")
         next_cursor_to_persist: str | None = None
         deals_fetched = 0
         executions_imported = 0
@@ -702,19 +1090,68 @@ async def sync_exness_account(
         unknown_symbols_set: set[str] = set()
         affected_instruments: dict[ObjectId, dict[str, Any]] = {}
 
-        # 1. Incremental Deals History (split by history_range_days; cursor never mixed w/ from/to)
-        deal_windows = _iter_time_windows(from_time, now, range_days)
+        if full_sync:
+            for ex in existing_execs:
+                if ex.get("provenance") == "broker" and ex.get("symbol"):
+                    matched_inst = resolve_symbol_from_lookup(str(ex["symbol"]), symbol_lookup)
+                    if matched_inst is not None:
+                        affected_instruments[matched_inst["_id"]] = matched_inst
+
+        # Recover any previously saved raw broker deals that failed/skipped ingestion earlier.
+        prior_raw_events = await db["raw_broker_events"].find(
+            {
+                "user_id": user_id,
+                "account_id": acct["_id"],
+                "source_type": "exness_deal",
+            }
+        ).to_list(length=50000)
+        for raw_ev in prior_raw_events:
+            src_id = str(raw_ev.get("source_id") or "")
+            raw_did = src_id[len("exness_deal:") :] if src_id.startswith("exness_deal:") else src_id
+            if not raw_did or raw_did in existing_exec_by_deal or raw_did in existing_cash_deal_ids:
+                continue
+            payload_doc = raw_ev.get("raw_payload")
+            if isinstance(payload_doc, dict):
+                ex_imp, cm_imp, _dup = await _ingest_exness_deal_record(
+                    db,
+                    user_id=user_id,
+                    acct=acct,
+                    account_currency=info.account_currency,
+                    raw_item=payload_doc,
+                    symbol_lookup=symbol_lookup,
+                    existing_exec_by_deal=existing_exec_by_deal,
+                    existing_cash_deal_ids=existing_cash_deal_ids,
+                    affected_instruments=affected_instruments,
+                    unknown_symbols_set=unknown_symbols_set,
+                    allow_repair=True,
+                    count_duplicate=False,
+                )
+                executions_imported += ex_imp
+                cash_imported += cm_imp
+
+        # 1. Incremental Deals History (drain saved_cursor first, then scan window slices)
+        deal_windows = _iter_time_windows(from_time, query_end, range_days)
+        window_entries: list[tuple[datetime | None, datetime | None, str | None]] = [
+            (w_start, w_end, None) for w_start, w_end in deal_windows
+        ]
         win_queue: list[tuple[datetime | None, datetime | None, str | None]] = (
-            [(None, None, saved_cursor)]
+            [(None, None, saved_cursor), *window_entries]
             if saved_cursor
-            else [(w_start, w_end, None) for w_start, w_end in deal_windows]
+            else window_entries
         )
         pages_used = 0
-        max_deal_pages = 50
+        max_deal_pages = 200
+        pagination_truncated = False
+        seen_cursors: set[str] = set()
         win_idx = 0
         while win_idx < len(win_queue) and pages_used < max_deal_pages:
             win_start, win_end, cur = win_queue[win_idx]
             while pages_used < max_deal_pages:
+                if cur:
+                    if cur in seen_cursors:
+                        next_cursor_to_persist = None
+                        break
+                    seen_cursors.add(cur)
                 pages_used += 1
                 try:
                     page_res = await client.get_deals_history(
@@ -726,186 +1163,77 @@ async def sync_exness_account(
                     )
                 except ExnessApiError as exc:
                     if cur is not None and exc.api_error_message == "REQUEST_INVALID_CURSOR":
-                        # Expired cursor: fall back to windowed incremental sync
+                        # Expired cursor: fall back to full bounded windowed sync
                         next_cursor_to_persist = None
-                        win_queue = [(w_s, w_e, None) for w_s, w_e in deal_windows]
+                        full_windows = _iter_time_windows(from_bound, query_end, range_days)
+                        win_queue = [(w_s, w_e, None) for w_s, w_e in full_windows]
+                        seen_cursors.clear()
                         win_idx = -1
                         break
                     raise
 
                 if not page_res.items:
-                    if page_res.has_more and page_res.next_cursor:
+                    if page_res.has_more and page_res.next_cursor and page_res.next_cursor != cur:
                         next_cursor_to_persist = page_res.next_cursor
                     else:
                         next_cursor_to_persist = None
                     break
 
                 for raw_item in page_res.items:
-                    deal, outer_event_time = _unwrap_history_item(raw_item, "deal")
                     deals_fetched += 1
-                    deal_id = str(deal.get("deal_id") or deal.get("id") or "")
-                    if not deal_id:
-                        continue
-                    ev_time = parse_datetime_cell(
-                        deal.get("create_time")
-                        or deal.get("time")
-                        or outer_event_time
-                        or deal.get("event_time")
-                        or deal.get("executed_at"),
-                        "UTC",
+                    ex_imp, cm_imp, dup_cnt = await _ingest_exness_deal_record(
+                        db,
+                        user_id=user_id,
+                        acct=acct,
+                        account_currency=info.account_currency,
+                        raw_item=raw_item,
+                        symbol_lookup=symbol_lookup,
+                        existing_exec_by_deal=existing_exec_by_deal,
+                        existing_cash_deal_ids=existing_cash_deal_ids,
+                        affected_instruments=affected_instruments,
+                        unknown_symbols_set=unknown_symbols_set,
+                        allow_repair=True,
+                        count_duplicate=True,
                     )
-                    source_id = f"exness_deal:{deal_id}"
-                    raw_payload = json.dumps(raw_item, sort_keys=True, default=str)
-                    try:
-                        await db["raw_broker_events"].insert_one(
-                            {
-                                "user_id": user_id,
-                                "account_id": acct["_id"],
-                                "source_id": source_id,
-                                "source_type": "exness_deal",
-                                "event_time": ev_time,
-                                "payload_hash": hashlib.sha256(
-                                    raw_payload.encode("utf-8")
-                                ).hexdigest(),
-                                "raw_payload": raw_item,
-                                "created_at": datetime.now(UTC),
-                            }
-                        )
-                    except DuplicateKeyError:
-                        duplicates_skipped += 1
-                        continue
+                    executions_imported += ex_imp
+                    cash_imported += cm_imp
+                    duplicates_skipped += dup_cnt
 
-                    raw_type = str(deal.get("type") or deal.get("side") or "").strip().lower()
-                    if raw_type in _CASH_DEAL_TYPES:
-                        amt_signed = (
-                            _extract_profit_amount(deal.get("profit"), deal.get("amount"))
-                            or Decimal("0")
-                        )
-                        if amt_signed == 0:
-                            continue
-                        movement_type = _resolve_cash_movement_type(raw_type, amt_signed)
-                        await db["cash_movements"].insert_one(
-                            {
-                                "user_id": user_id,
-                                "account_id": acct["_id"],
-                                "movement_type": movement_type,
-                                "amount": to_decimal128(abs(amt_signed)),
-                                "currency": info.account_currency,
-                                "event_time": ev_time,
-                                "provenance": "broker",
-                                "external_deal_id": deal_id,
-                                "source_fingerprint": f"exness_cash:{acct['_id']}:{deal_id}",
-                                "notes": str(deal.get("comment") or f"Exness {raw_type}"),
-                                "created_at": datetime.now(UTC),
-                            }
-                        )
-                        cash_imported += 1
-                        continue
-
-                    raw_dir = str(deal.get("direction") or deal.get("side") or "").strip().lower()
-                    if raw_type in ("buy", "sell"):
-                        exec_side: str = raw_type
-                    elif (raw_type in ("open", "close") or not raw_type) and raw_dir in (
-                        "buy",
-                        "sell",
-                    ):
-                        exec_side = raw_dir
-                    else:
-                        continue
-
-                    sym_raw = str(
-                        deal.get("instrument") or deal.get("symbol") or ""
-                    ).strip().upper()
-                    if not sym_raw or sym_raw not in symbol_lookup:
-                        if sym_raw:
-                            unknown_symbols_set.add(sym_raw)
-                        continue
-
-                    inst = symbol_lookup[sym_raw]
-                    affected_instruments[inst["_id"]] = inst
-                    qty = to_decimal(str(deal.get("volume") or deal.get("qty") or "0"))
-                    price = to_decimal(str(deal.get("price") or "0"))
-                    if qty <= 0:
-                        continue
-
-                    # Exness/MT5 reports commission and swap as negative cash impacts when charged.
-                    comm = -to_decimal(str(deal.get("commission") or "0"))
-                    swap = -to_decimal(str(deal.get("swap") or "0"))
-                    other = -to_decimal(str(deal.get("fee") or "0"))
-                    broker_pnl = _extract_profit_amount(deal.get("profit"))
-
-                    if raw_type == "open":
-                        entry_type: Literal["in", "out", "inout", "out_by"] = "in"
-                    elif raw_type == "close":
-                        entry_type = "out"
-                    else:
-                        entry_raw = str(
-                            deal.get("entry") or deal.get("deal_entry_type") or "in"
-                        ).lower()
-                        entry_type = (
-                            "out"
-                            if "out" in entry_raw and "in" not in entry_raw
-                            else ("inout" if "inout" in entry_raw else "in")
-                        )
-
-                    pos_id = deal.get("position_id") or deal.get("position")
-                    pos_key = f"exness:{pos_id}" if pos_id else None
-                    order_id = str(deal.get("order_id") or deal.get("order") or "") or None
-
-                    exec_doc: dict[str, Any] = {
-                        "_id": ObjectId(),
-                        "user_id": user_id,
-                        "account_id": acct["_id"],
-                        "instrument_id": inst["_id"],
-                        "symbol": inst["canonical_symbol"],
-                        "side": exec_side,
-                        "deal_entry_type": entry_type,
-                        "qty": to_decimal128(qty),
-                        "price": to_decimal128(price),
-                        "commission": to_decimal128(comm),
-                        "swap": to_decimal128(swap),
-                        "other_fees": to_decimal128(other),
-                        "taxes": to_decimal128("0"),
-                        "broker_reported_pnl": (
-                            to_decimal128(broker_pnl) if broker_pnl is not None else None
-                        ),
-                        "currency": info.account_currency,
-                        "event_time": ev_time,
-                        "provenance": "broker",
-                        "external_deal_id": deal_id,
-                        "external_order_id": order_id,
-                        "position_key": pos_key,
-                        "note": str(deal.get("comment") or ""),
-                        "created_at": datetime.now(UTC),
-                    }
-                    try:
-                        await db["executions"].insert_one(exec_doc)
-                        executions_imported += 1
-                    except DuplicateKeyError:
-                        duplicates_skipped += 1
-
-                if not page_res.has_more or not page_res.next_cursor:
+                if not page_res.has_more or not page_res.next_cursor or page_res.next_cursor == cur:
                     next_cursor_to_persist = None
                     break
                 cur = page_res.next_cursor
                 if pages_used >= max_deal_pages:
                     next_cursor_to_persist = cur
+                    pagination_truncated = True
+                    break
+            else:
+                if cur is not None:
+                    pagination_truncated = True
             win_idx += 1
+
+        if win_idx < len(win_queue) and pages_used >= max_deal_pages:
+            pagination_truncated = True
 
         # 2. Fetch Historical Orders separately (never mixed into executions)
         orders_fetched = 0
         ord_pages_used = 0
-        max_order_pages = 25
+        max_order_pages = 50
         for ord_win_start, ord_win_end in deal_windows:
             ord_cursor: str | None = None
+            ord_seen_cursors: set[str] = set()
             while ord_pages_used < max_order_pages:
+                if ord_cursor:
+                    if ord_cursor in ord_seen_cursors:
+                        break
+                    ord_seen_cursors.add(ord_cursor)
                 ord_pages_used += 1
                 ord_res = await client.get_orders_history(
                     str(ext_id),
                     cursor=ord_cursor,
                     from_time=ord_win_start if ord_cursor is None else None,
                     to_time=ord_win_end if ord_cursor is None else None,
-                    limit=200,
+                    limit=info.max_deals_per_request,
                 )
                 if not ord_res.items:
                     break
@@ -923,6 +1251,12 @@ async def sync_exness_account(
                         }
                     )
                     if existing_ord is None:
+                        ord_qty = (
+                            _extract_decimal_amount(
+                                order.get("volume"), order.get("qty"), default=Decimal("0")
+                            )
+                            or Decimal("0")
+                        )
                         with contextlib.suppress(DuplicateKeyError):
                             await db["orders"].insert_one(
                                 {
@@ -940,13 +1274,15 @@ async def sync_exness_account(
                                     ).lower(),
                                     "order_type": str(order.get("order_type") or "market"),
                                     "state": str(order.get("state") or "closed"),
-                                    "requested_qty": to_decimal128(
-                                        str(order.get("volume") or order.get("qty") or "0")
-                                    ),
+                                    "requested_qty": to_decimal128(ord_qty),
                                     "created_at": datetime.now(UTC),
                                 }
                             )
-                if not ord_res.has_more or not ord_res.next_cursor:
+                if (
+                    not ord_res.has_more
+                    or not ord_res.next_cursor
+                    or ord_res.next_cursor == ord_cursor
+                ):
                     break
                 ord_cursor = ord_res.next_cursor
             if ord_pages_used >= max_order_pages:
@@ -964,6 +1300,11 @@ async def sync_exness_account(
 
         # 4. Snapshot reconciliation against open positions
         reconciliation_warnings: list[str] = []
+        if pagination_truncated:
+            reconciliation_warnings.append(
+                "Exness sync reached page limit before exhausting all windows; "
+                "run Sync Now to continue."
+            )
         if unknown_symbols_set:
             reconciliation_warnings.append(
                 f"Skipped unsupported/unknown symbols: {', '.join(sorted(unknown_symbols_set))}"
@@ -991,8 +1332,13 @@ async def sync_exness_account(
 
         snap_qty_by_sym: dict[str, Decimal] = {}
         for sp in snap_positions:
-            sym = str(sp.get("instrument") or sp.get("symbol") or "").upper()
-            q = to_decimal(str(sp.get("volume") or sp.get("qty") or "0"))
+            sym_raw = str(sp.get("instrument") or sp.get("symbol") or "").strip().upper()
+            resolved_inst = resolve_symbol_from_lookup(sym_raw, symbol_lookup)
+            sym = str(resolved_inst["canonical_symbol"]).upper() if resolved_inst else sym_raw
+            q = (
+                _extract_decimal_amount(sp.get("volume"), sp.get("qty"), default=Decimal("0"))
+                or Decimal("0")
+            )
             snap_qty_by_sym[sym] = snap_qty_by_sym.get(sym, Decimal("0")) + q
 
         recon_qty_by_sym: dict[str, Decimal] = {}
@@ -1011,6 +1357,9 @@ async def sync_exness_account(
                 )
 
         completed_at = datetime.now(UTC)
+        last_sync_to_store = (
+            acct.get("last_sync_at") if pagination_truncated else now
+        )
         await db["sync_jobs"].update_one(
             {"_id": job_oid},
             {
@@ -1033,7 +1382,7 @@ async def sync_exness_account(
             {"_id": acct["_id"], "user_id": user_id},
             {
                 "$set": {
-                    "last_sync_at": completed_at,
+                    "last_sync_at": last_sync_to_store,
                     "last_sync_status": "succeeded",
                     "last_cursor": next_cursor_to_persist,
                     "history_coverage_warning": history_warning,

@@ -142,6 +142,18 @@ async def sync_frankfurter_rates(
     return FxSyncResponse(base_currency=base, synced_count=len(saved), rates=saved)
 
 
+_CENT_UNITS_PER_USD = Decimal("100")
+_USD_PER_CENT_UNIT = Decimal("0.01")
+
+
+def _normalize_cent_currency(ccy: str) -> tuple[str, Decimal]:
+    """Map US Cent ('USC') to USD with its fixed 1 USD = 100 USC peg."""
+    cleaned = ccy.strip().upper()
+    if cleaned == "USC":
+        return "USD", _USD_PER_CENT_UNIT
+    return cleaned, Decimal("1")
+
+
 class FxRateResolver:
     """Deterministic FX resolver converting between account currencies and reporting currency."""
 
@@ -188,21 +200,38 @@ class FxRateResolver:
         to_currency: str,
         at_utc: datetime,
     ) -> tuple[Decimal | None, str | None, datetime | None]:
-        src = from_currency.strip().upper()
-        dst = to_currency.strip().upper()
-        if src == dst:
+        src_orig = from_currency.strip().upper()
+        dst_orig = to_currency.strip().upper()
+        if src_orig == dst_orig:
             return Decimal("1"), "identity", None
+
+        # Explicit DB pair takes precedence if a user stored an override directly.
+        exact = self._lookup_direct_or_inverse(src_orig, dst_orig, at_utc)
+        if exact is not None:
+            return exact
+
+        src, src_to_usd_factor = _normalize_cent_currency(src_orig)
+        dst, dst_to_usd_factor = _normalize_cent_currency(dst_orig)
+        cent_scale = (src_to_usd_factor / dst_to_usd_factor).quantize(
+            _Q8, rounding=ROUND_HALF_UP
+        )
+
+        if src == dst:
+            return cent_scale, "fixed_cent_peg", _ensure_utc(at_utc)
 
         direct = self._lookup_direct_or_inverse(src, dst, at_utc)
         if direct is not None:
-            return direct
+            scaled = (direct[0] * cent_scale).quantize(_Q8, rounding=ROUND_HALF_UP)
+            return scaled, direct[1], direct[2]
 
         # Cross triangulation via USD if both legs exist
         if src != "USD" and dst != "USD":
             leg1 = self._lookup_direct_or_inverse(src, "USD", at_utc)
             leg2 = self._lookup_direct_or_inverse("USD", dst, at_utc)
             if leg1 is not None and leg2 is not None:
-                cross_rate = (leg1[0] * leg2[0]).quantize(_Q8, rounding=ROUND_HALF_UP)
+                cross_rate = (leg1[0] * leg2[0] * cent_scale).quantize(
+                    _Q8, rounding=ROUND_HALF_UP
+                )
                 src_label = f"{leg1[1]}+{leg2[1]}_via_USD"
                 ts = max(leg1[2], leg2[2])
                 return cross_rate, src_label, ts
