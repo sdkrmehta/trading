@@ -26,7 +26,7 @@ def b64url_decode_nopad(text: str) -> bytes:
 
 def load_ed25519_private_key(raw_key: str) -> Ed25519PrivateKey:
     """Parse an Ed25519 private key from PEM, 64-char hex seed, or base64/base64url seed."""
-    cleaned = raw_key.strip()
+    cleaned = raw_key.strip().replace("\\n", "\n")
     if not cleaned:
         raise ValueError("Ed25519 private key cannot be empty")
 

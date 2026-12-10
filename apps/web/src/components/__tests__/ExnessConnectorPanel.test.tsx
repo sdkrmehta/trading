@@ -135,4 +135,156 @@ describe("ExnessConnectorPanel", () => {
       expect(screen.getByText(/Sync succeeded: 2 executions/)).toBeInTheDocument();
     });
   });
+
+  it("allows updating credentials on an unkeyed Exness account and shows sync failure errors", async () => {
+    let postedConnectBody: Record<string, unknown> = {};
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/connectors/exness") && !init?.method) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify([
+              {
+                account_id: "acct-revoked",
+                account_name: "Exness Trading Account",
+                external_account_id: "22000015604",
+                access_point_url: "https://api.exness-api.com",
+                credential_mode: "none",
+                api_key_masked: null,
+                has_credentials: false,
+                read_only_scope: true,
+                accounting_mode: "hedging",
+                account_currency: "USC",
+                history_max_days: 90,
+                last_sync_at: "2026-12-08T02:01:00Z",
+                last_sync_status: "failed",
+                last_cursor: null,
+                history_coverage_warning: null,
+                reconciliation_warnings: [],
+              },
+            ]),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          )
+        );
+      }
+      if (url.endsWith("/connectors/exness/acct-revoked/health")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              account: {
+                account_id: "acct-revoked",
+                account_name: "Exness Trading Account",
+                external_account_id: "22000015604",
+                access_point_url: "https://api.exness-api.com",
+                credential_mode: "none",
+                api_key_masked: null,
+                has_credentials: false,
+                read_only_scope: true,
+                accounting_mode: "hedging",
+                account_currency: "USC",
+                history_max_days: 90,
+                last_sync_at: "2026-12-08T02:01:00Z",
+                last_sync_status: "failed",
+                last_cursor: null,
+                history_coverage_warning: null,
+                reconciliation_warnings: [],
+              },
+              recent_jobs: [
+                {
+                  id: "job-fail-1",
+                  account_id: "acct-revoked",
+                  connector: "exness",
+                  status: "failed",
+                  started_at: "2026-12-10T02:16:00Z",
+                  completed_at: "2026-12-10T02:16:01Z",
+                  cursor: null,
+                  deals_fetched: 0,
+                  orders_fetched: 0,
+                  executions_imported: 0,
+                  cash_imported: 0,
+                  duplicates_skipped: 0,
+                  reconstructed_trades: 0,
+                  unknown_symbols: [],
+                  reconciliation_warnings: [],
+                  errors: ["AUTH_INVALID_SIGNATURE: API key expired"],
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          )
+        );
+      }
+      if (url.endsWith("/connectors/exness/connect") && init?.method === "POST") {
+        postedConnectBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              account_id: "acct-revoked",
+              account_name: "Exness Trading Account",
+              external_account_id: "22000015604",
+              access_point_url: "https://api.exness-api.com",
+              credential_mode: "encrypted_db",
+              api_key_masked: "****5678",
+              has_credentials: true,
+              read_only_scope: true,
+              accounting_mode: "hedging",
+              account_currency: "USC",
+              history_max_days: 90,
+              last_sync_at: null,
+              last_sync_status: null,
+              last_cursor: null,
+              history_coverage_warning: null,
+              reconciliation_warnings: [],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          )
+        );
+      }
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            total_trades: 0,
+            complete_fees_pct: "0",
+            broker_linked_pct: "0",
+            unresolved_symbols: [],
+            unknown_timezone_accounts: 0,
+            duplicate_events_prevented: 0,
+            unclassified_trades: 0,
+            sync_failures_count: 1,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        )
+      );
+    });
+
+    render(<ExnessConnectorPanel />);
+
+    await waitFor(() => {
+      expect(screen.getByText(/missing \/ expired/i)).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Sync Health" }));
+    await waitFor(() => {
+      expect(screen.getByText("AUTH_INVALID_SIGNATURE: API key expired")).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Update Key" }));
+    expect(screen.getByText(/Update Credentials \(22000015604\)/)).toBeInTheDocument();
+
+    fireEvent.change(screen.getByPlaceholderText("EXN-API-KEY (e.g. exnsk-...)"), {
+      target: { value: "exnsk-new-key-5678" },
+    });
+    fireEvent.change(
+      screen.getByPlaceholderText("Ed25519 Private Key (PEM, 64-char hex, or base64 seed)"),
+      { target: { value: "01".repeat(32) } }
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Update Read-Only Connection" }));
+
+    await waitFor(() => {
+      expect(postedConnectBody.account_id).toBe("acct-revoked");
+      expect(postedConnectBody.external_account_id).toBe("22000015604");
+      expect(screen.getByText(/Updated Exness account 22000015604/)).toBeInTheDocument();
+    });
+  });
 });

@@ -181,19 +181,38 @@ def _build_exness_client(
     )
 
 
-def exness_account_status_to_public(doc: dict[str, Any]) -> ExnessAccountStatusPublic:
+def exness_account_status_to_public(
+    doc: dict[str, Any],
+    settings: Settings | None = None,
+) -> ExnessAccountStatusPublic:
     mode = doc.get("credential_mode", "none")
-    has_creds = (
-        mode == "env_vars"
-        or (mode == "encrypted_db" and bool(doc.get("encrypted_api_key")))
-    )
+    api_key_masked = doc.get("api_key_masked")
+    if mode == "env_vars":
+        if settings is not None:
+            has_creds = bool(
+                settings.exness_api_key is not None
+                and settings.exness_api_key.get_secret_value().strip()
+                and settings.exness_private_key is not None
+                and settings.exness_private_key.get_secret_value().strip()
+            )
+            api_key_masked = (
+                f"env:{SecretBox.mask_secret(settings.exness_api_key.get_secret_value().strip())}"
+                if settings.exness_api_key is not None
+                and settings.exness_api_key.get_secret_value().strip()
+                else None
+            )
+        else:
+            has_creds = True
+    else:
+        has_creds = mode == "encrypted_db" and bool(doc.get("encrypted_api_key"))
+
     return ExnessAccountStatusPublic(
         account_id=str(doc["_id"]),
         account_name=doc["account_name"],
         external_account_id=str(doc.get("external_account_id") or ""),
         access_point_url=str(doc.get("access_point_url") or "https://api.exness-api.com"),
         credential_mode=mode if mode in ("encrypted_db", "env_vars") else "none",
-        api_key_masked=doc.get("api_key_masked"),
+        api_key_masked=api_key_masked,
         has_credentials=has_creds,
         read_only_scope=bool(doc.get("read_only_scope", True)),
         accounting_mode=doc["accounting_mode"],
@@ -270,14 +289,47 @@ async def connect_exness_account(
         enc_priv_key = box.encrypt_secret(payload.private_key.strip())
         masked_key = SecretBox.mask_secret(payload.api_key.strip())
     else:
-        if settings.exness_api_key is not None:
-            masked_key = SecretBox.mask_secret(settings.exness_api_key.get_secret_value())
+        if (
+            settings.exness_api_key is None
+            or not settings.exness_api_key.get_secret_value().strip()
+            or settings.exness_private_key is None
+            or not settings.exness_private_key.get_secret_value().strip()
+        ):
+            raise DomainError(
+                "EXNESS_API_KEY and EXNESS_PRIVATE_KEY env secrets are not configured "
+                "on the server",
+                status_code=400,
+            )
+        env_api = settings.exness_api_key.get_secret_value().strip()
+        env_priv = settings.exness_private_key.get_secret_value().strip()
+        try:
+            ExnessRequestSigner(api_key=env_api, private_key_material=env_priv)
+        except ValueError as exc:
+            raise DomainError(
+                f"Invalid server EXNESS_API_KEY / EXNESS_PRIVATE_KEY credentials: {exc}",
+                status_code=422,
+            ) from exc
+        masked_key = f"env:{SecretBox.mask_secret(env_api)}"
 
+    ext_id = payload.external_account_id.strip()
+    existing: dict[str, Any] | None = None
     if payload.account_id:
         existing = await get_user_account(db, user_id=user_id, account_id=payload.account_id)
+    else:
+        existing = await db["broker_accounts"].find_one(
+            {
+                "user_id": user_id,
+                "broker": "exness",
+                "external_account_id": ext_id,
+            }
+        )
+
+    if existing is not None:
+        target_account_id = str(existing["_id"])
         updates: dict[str, Any] = {
             "broker": "exness",
-            "external_account_id": payload.external_account_id.strip(),
+            "account_name": payload.account_name.strip() or existing["account_name"],
+            "external_account_id": ext_id,
             "access_point_url": payload.access_point_url,
             "resolved_access_point_url": None,
             "credential_mode": payload.credential_mode,
@@ -297,7 +349,7 @@ async def connect_exness_account(
                 "Exness external_account_id is already linked",
                 status_code=409,
             ) from exc
-        updated = await get_user_account(db, user_id=user_id, account_id=payload.account_id)
+        updated = await get_user_account(db, user_id=user_id, account_id=target_account_id)
         acct_oid = existing["_id"]
         doc_result = updated
     else:
@@ -311,7 +363,7 @@ async def connect_exness_account(
             "starting_balance": to_decimal128("0"),
             "accounting_mode": "hedging",
             "cost_basis_method": "weighted_avg",
-            "external_account_id": payload.external_account_id.strip(),
+            "external_account_id": ext_id,
             "access_point_url": payload.access_point_url,
             "credential_mode": payload.credential_mode,
             "encrypted_api_key": enc_api_key,
@@ -342,11 +394,11 @@ async def connect_exness_account(
         request_id=request_id,
         ip_hash=ip_hash,
         metadata={
-            "external_account_id": payload.external_account_id.strip(),
+            "external_account_id": ext_id,
             "credential_mode": payload.credential_mode,
         },
     )
-    return exness_account_status_to_public(doc_result)
+    return exness_account_status_to_public(doc_result, settings=settings)
 
 
 async def revoke_exness_credentials(
@@ -1022,10 +1074,20 @@ async def sync_exness_account(
             {"$set": {"last_sync_status": fail_status, "updated_at": datetime.now(UTC)}},
         )
         raise DomainError(exc.message, status_code=exc.status_code) from exc
-    except DomainError:
+    except DomainError as exc:
         await db["sync_jobs"].update_one(
             {"_id": job_oid},
-            {"$set": {"status": "failed", "completed_at": datetime.now(UTC)}},
+            {
+                "$set": {
+                    "status": "failed",
+                    "completed_at": datetime.now(UTC),
+                    "errors": [exc.message],
+                }
+            },
+        )
+        await db["broker_accounts"].update_one(
+            {"_id": acct["_id"], "user_id": user_id},
+            {"$set": {"last_sync_status": "failed", "updated_at": datetime.now(UTC)}},
         )
         raise
     finally:
@@ -1045,6 +1107,7 @@ async def get_exness_sync_health(
     *,
     user_id: ObjectId,
     account_id: str,
+    settings: Settings | None = None,
 ) -> ExnessSyncHealthResponse:
     acct = await get_user_account(db, user_id=user_id, account_id=account_id)
     jobs = (
@@ -1055,7 +1118,7 @@ async def get_exness_sync_health(
         .to_list(length=20)
     )
     return ExnessSyncHealthResponse(
-        account=exness_account_status_to_public(acct),
+        account=exness_account_status_to_public(acct, settings=settings),
         recent_jobs=[sync_job_to_public(j) for j in jobs],
     )
 

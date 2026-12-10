@@ -48,6 +48,7 @@ def _get_transport_factory(request: Request) -> Callable[[], httpx.AsyncBaseTran
 @router.get("/connectors/exness", response_model=list[ExnessAccountStatusPublic])
 async def list_exness_accounts(
     principal: AuthenticatedPrincipal = Depends(get_current_principal),
+    settings: Settings = Depends(get_app_settings),
     db: Any = Depends(get_db),
 ) -> list[ExnessAccountStatusPublic]:
     docs = (
@@ -56,7 +57,7 @@ async def list_exness_accounts(
         .sort("created_at", -1)
         .to_list(length=100)
     )
-    return [exness_account_status_to_public(d) for d in docs]
+    return [exness_account_status_to_public(d, settings=settings) for d in docs]
 
 
 @router.post("/connectors/exness/connect", response_model=ExnessAccountStatusPublic)
@@ -120,9 +121,12 @@ async def post_sync_exness(
 async def get_sync_health(
     account_id: str,
     principal: AuthenticatedPrincipal = Depends(get_current_principal),
+    settings: Settings = Depends(get_app_settings),
     db: Any = Depends(get_db),
 ) -> ExnessSyncHealthResponse:
-    return await get_exness_sync_health(db, user_id=principal.user_id, account_id=account_id)
+    return await get_exness_sync_health(
+        db, user_id=principal.user_id, account_id=account_id, settings=settings
+    )
 
 
 @router.delete(

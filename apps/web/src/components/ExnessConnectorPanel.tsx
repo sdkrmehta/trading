@@ -27,7 +27,8 @@ export function ExnessConnectorPanel({ onSynced }: ExnessConnectorPanelProps) {
   const [quality, setQuality] = useState<DataQualityDashboard | null>(null);
   const [selectedHealth, setSelectedHealth] = useState<ExnessSyncHealth | null>(null);
 
-  // Connect form
+  // Connect / Update form
+  const [editingAccountId, setEditingAccountId] = useState<string | null>(null);
   const [accountName, setAccountName] = useState("Exness Trading Account");
   const [externalId, setExternalId] = useState("");
   const [accessPoint, setAccessPoint] = useState("https://api.exness-api.com");
@@ -57,13 +58,38 @@ export function ExnessConnectorPanel({ onSynced }: ExnessConnectorPanelProps) {
     void loadAll();
   }, [loadAll]);
 
+  const startEditAccount = (acct: ExnessAccountStatus) => {
+    setError(null);
+    setMessage(null);
+    setEditingAccountId(acct.account_id);
+    setAccountName(acct.account_name);
+    setExternalId(acct.external_account_id);
+    setAccessPoint(acct.access_point_url || "https://api.exness-api.com");
+    setCredMode(acct.credential_mode === "env_vars" ? "env_vars" : "encrypted_db");
+    setApiKey("");
+    setPrivateKey("");
+    setReadOnlyConfirmed(true);
+  };
+
+  const cancelEditAccount = () => {
+    setEditingAccountId(null);
+    setAccountName("Exness Trading Account");
+    setExternalId("");
+    setAccessPoint("https://api.exness-api.com");
+    setCredMode("encrypted_db");
+    setApiKey("");
+    setPrivateKey("");
+  };
+
   const handleConnect = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
     setMessage(null);
     setBusyId("connect");
     try {
+      const wasEditing = Boolean(editingAccountId);
       const res = await connectExnessAccount({
+        account_id: editingAccountId ?? undefined,
         account_name: accountName,
         external_account_id: externalId,
         access_point_url: accessPoint,
@@ -72,10 +98,12 @@ export function ExnessConnectorPanel({ onSynced }: ExnessConnectorPanelProps) {
         private_key: credMode === "encrypted_db" ? privateKey : undefined,
         read_only_confirmed: readOnlyConfirmed,
       });
-      setApiKey("");
-      setPrivateKey("");
-      setExternalId("");
-      setMessage(`Connected Exness account ${res.external_account_id} (${res.api_key_masked ?? "env_vars"}).`);
+      cancelEditAccount();
+      setMessage(
+        `${wasEditing ? "Updated" : "Saved"} Exness account ${res.external_account_id} (${
+          res.api_key_masked ?? res.credential_mode
+        }).`
+      );
       await loadAll();
       onSynced?.();
     } catch (err) {
@@ -176,9 +204,20 @@ export function ExnessConnectorPanel({ onSynced }: ExnessConnectorPanelProps) {
 
         <div className="grid gap-6 lg:grid-cols-3">
           <form onSubmit={(e) => void handleConnect(e)} className="space-y-3 rounded border border-border bg-canvas p-4">
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-muted">
-              Link Exness Account
-            </h3>
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-muted">
+                {editingAccountId ? `Update Credentials (${externalId})` : "Link Exness Account"}
+              </h3>
+              {editingAccountId && (
+                <button
+                  type="button"
+                  onClick={cancelEditAccount}
+                  className="text-[11px] text-muted underline hover:text-ink"
+                >
+                  Cancel
+                </button>
+              )}
+            </div>
             <input
               type="text"
               required
@@ -212,7 +251,7 @@ export function ExnessConnectorPanel({ onSynced }: ExnessConnectorPanelProps) {
               <option value="env_vars">Use Server Env Secrets (EXNESS_API_KEY)</option>
             </select>
 
-            {credMode === "encrypted_db" && (
+            {credMode === "encrypted_db" ? (
               <>
                 <input
                   type="text"
@@ -231,6 +270,12 @@ export function ExnessConnectorPanel({ onSynced }: ExnessConnectorPanelProps) {
                   className="w-full rounded border border-border bg-surface px-2.5 py-1.5 font-mono text-xs"
                 />
               </>
+            ) : (
+              <div className="rounded border border-border bg-surface px-2.5 py-2 text-[11px] text-muted">
+                Reads <span className="font-mono text-ink">EXNESS_API_KEY</span> and{" "}
+                <span className="font-mono text-ink">EXNESS_PRIVATE_KEY</span> from your Render /
+                server environment variables at runtime.
+              </div>
             )}
 
             <label className="flex items-start gap-2 text-[11px] text-muted">
@@ -248,7 +293,11 @@ export function ExnessConnectorPanel({ onSynced }: ExnessConnectorPanelProps) {
               disabled={busyId === "connect"}
               className="w-full rounded bg-accent px-4 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-50"
             >
-              {busyId === "connect" ? "Connecting..." : "Save Read-Only Connection"}
+              {busyId === "connect"
+                ? "Saving..."
+                : editingAccountId
+                  ? "Update Read-Only Connection"
+                  : "Save Read-Only Connection"}
             </button>
           </form>
 
@@ -268,9 +317,19 @@ export function ExnessConnectorPanel({ onSynced }: ExnessConnectorPanelProps) {
                       <div className="font-mono text-[11px] text-muted">
                         {acct.account_currency} &middot; {acct.accounting_mode} &middot; key:{" "}
                         {acct.api_key_masked ?? acct.credential_mode}
+                        {!acct.has_credentials && (
+                          <span className="ml-2 text-loss">(missing / expired — click Update Key)</span>
+                        )}
                       </div>
                     </div>
                     <div className="flex flex-wrap gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => startEditAccount(acct)}
+                        className="rounded border border-border bg-surface px-2.5 py-1 text-[11px] hover:bg-elevated"
+                      >
+                        Update Key
+                      </button>
                       <button
                         type="button"
                         disabled={!acct.has_credentials || busyId === acct.account_id}
@@ -340,16 +399,35 @@ export function ExnessConnectorPanel({ onSynced }: ExnessConnectorPanelProps) {
                     </thead>
                     <tbody className="divide-y divide-border">
                       {selectedHealth.recent_jobs.map((j) => (
-                        <tr key={j.id}>
-                          <td className="py-1 text-muted">{j.started_at.slice(0, 16)}</td>
-                          <td className="py-1 uppercase">{j.status}</td>
-                          <td className="py-1">{j.deals_fetched}</td>
-                          <td className="py-1">{j.orders_fetched}</td>
-                          <td className="py-1">
-                            {j.executions_imported}E / {j.cash_imported}C
-                          </td>
-                          <td className="py-1 text-muted">{j.duplicates_skipped}</td>
-                        </tr>
+                        <React.Fragment key={j.id}>
+                          <tr>
+                            <td className="py-1 text-muted">{j.started_at.slice(0, 16)}</td>
+                            <td
+                              className={`py-1 uppercase ${
+                                j.status === "failed" || j.status === "rate_limited"
+                                  ? "text-loss"
+                                  : j.status === "succeeded"
+                                    ? "text-gain"
+                                    : ""
+                              }`}
+                            >
+                              {j.status}
+                            </td>
+                            <td className="py-1">{j.deals_fetched}</td>
+                            <td className="py-1">{j.orders_fetched}</td>
+                            <td className="py-1">
+                              {j.executions_imported}E / {j.cash_imported}C
+                            </td>
+                            <td className="py-1 text-muted">{j.duplicates_skipped}</td>
+                          </tr>
+                          {j.errors.length > 0 && (
+                            <tr>
+                              <td colSpan={6} className="pb-1.5 font-sans text-[11px] text-loss">
+                                {j.errors.join(" | ")}
+                              </td>
+                            </tr>
+                          )}
+                        </React.Fragment>
                       ))}
                     </tbody>
                   </table>

@@ -450,3 +450,93 @@ async def test_exness_connect_test_incremental_sync_reconcile_and_revoke() -> No
         assert rev_res.status_code == 200
         assert rev_res.json()["has_credentials"] is False
         assert rev_res.json()["credential_mode"] == "none"
+
+        # Re-connecting with the same external_account_id (even without passing account_id)
+        # updates the existing account cleanly instead of failing with 409 already connected.
+        reconn_res = await client.post(
+            "/api/v1/connectors/exness/connect",
+            json={
+                "account_name": "Exness Pro",
+                "external_account_id": "998877",
+                "access_point_url": "https://api.exness-api.com",
+                "credential_mode": "encrypted_db",
+                "api_key": "exnsk-rotated-secret-4455",
+                "private_key": priv_b64,
+                "read_only_confirmed": True,
+            },
+        )
+        assert reconn_res.status_code == 200
+        reconn = reconn_res.json()
+        assert reconn["account_id"] == acct_id
+        assert reconn["has_credentials"] is True
+        assert reconn["api_key_masked"].endswith("4455")
+
+        # Switching to env_vars fails cleanly when server EXNESS_* env secrets are absent
+        bad_env = await client.post(
+            "/api/v1/connectors/exness/connect",
+            json={
+                "account_id": acct_id,
+                "account_name": "Exness Pro",
+                "external_account_id": "998877",
+                "access_point_url": "https://api.exness-api.com",
+                "credential_mode": "env_vars",
+                "read_only_confirmed": True,
+            },
+        )
+        assert bad_env.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_exness_env_vars_mode_updates_live_status_and_syncs() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers["EXN-API-KEY"] == "exnsk-render-env-8899"
+        if request.url.path == "/v1/trading/access-point":
+            return httpx.Response(
+                200,
+                json={"account_id": "22000015604", "access_point": "https://ap-env.exness.com"},
+            )
+        if request.url.path == "/v1/configuration/accounts/22000015604/account":
+            return httpx.Response(
+                200,
+                json={
+                    "account_id": "22000015604",
+                    "account_name": "Exness Live",
+                    "settings": {"currency": "USC", "accounting_mode": "hedging"},
+                },
+            )
+        return httpx.Response(
+            200,
+            json={"limits": {"rest": {"methods": []}}},
+        )
+
+    async with create_test_client(
+        exness_api_key="exnsk-render-env-8899",
+        exness_private_key=_FIXED_SEED_HEX,
+    ) as (client, _mongo, _settings):
+        app = client._transport.app  # type: ignore[attr-defined]
+        app.state.exness_transport_factory = lambda: httpx.MockTransport(handler)
+
+        await client.post(
+            "/api/v1/auth/setup",
+            json={"email": "exenv@example.com", "password": "ExnessPassword123!"},
+        )
+        conn_res = await client.post(
+            "/api/v1/connectors/exness/connect",
+            json={
+                "account_name": "Exness Env Account",
+                "external_account_id": "22000015604",
+                "access_point_url": "https://api.exness-api.com",
+                "credential_mode": "env_vars",
+                "read_only_confirmed": True,
+            },
+        )
+        assert conn_res.status_code == 200
+        body = conn_res.json()
+        assert body["credential_mode"] == "env_vars"
+        assert body["has_credentials"] is True
+        assert body["api_key_masked"].startswith("env:")
+        assert body["api_key_masked"].endswith("8899")
+
+        test_res = await client.post(f"/api/v1/connectors/exness/{body['account_id']}/test")
+        assert test_res.status_code == 200
+        assert test_res.json()["account_currency"] == "USC"
